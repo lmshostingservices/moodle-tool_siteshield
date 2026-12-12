@@ -91,4 +91,30 @@ final class engine_test extends \advanced_testcase {
         $this->assertGreaterThanOrEqual(0, $report['score']);
         $this->assertLessThanOrEqual(100, $report['score']);
     }
+
+    /**
+     * Cache files Moodle rebuilds itself are recognised; anything else in moodledata is not.
+     */
+    public function test_moodledata_generated(): void {
+        $this->assertTrue(\tool_siteshield\engine\ms_is_moodledata_generated('cache/core_component.php'));
+        $this->assertTrue(\tool_siteshield\engine\ms_is_moodledata_generated('localcache/di/CompiledContainer.php'));
+        $this->assertFalse(\tool_siteshield\engine\ms_is_moodledata_generated('temp/shell.php'));
+        $this->assertFalse(\tool_siteshield\engine\ms_is_moodledata_generated('cache/../filedir/x.php'));
+    }
+
+    /**
+     * Reading the start of a folder returns nothing and raises no notice.
+     */
+    public function test_head_of_folder(): void {
+        $this->assertSame('', \tool_siteshield\engine\ms_head(make_request_directory()));
+    }
+
+    /**
+     * With online checks off, downloads are refused before any connection is made.
+     */
+    public function test_offline_blocks_downloads(): void {
+        \tool_siteshield\engine\ms_offline(true);
+        $this->assertNull(\tool_siteshield\engine\ms_http_get('https://download.moodle.org/api/1.3/pluglist.php'));
+        \tool_siteshield\engine\ms_offline(false);
+    }
 }

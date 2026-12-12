@@ -52,7 +52,7 @@ if (!defined('SITESHIELD_LIBRARY')) {
 }
 @set_time_limit(0);
 
-const MS_VERSION = '1.0.1';
+const MS_VERSION = '1.0.2';
 const MS_DATA_DATE = '2026-12-12';
 
 // ---------------------------------------------------------------------------
@@ -238,8 +238,25 @@ function ms_human_bytes(int $b): string {
     return round($b, 1) . ' ' . $u[$i];
 }
 
+/**
+ * Whether online checks are off for this run. Set once from the options, checked by every download.
+ *
+ * @param bool|null $set new value, or null to read
+ * @return bool
+ */
+function ms_offline(?bool $set = null): bool {
+    static $offline = false;
+    if ($set !== null) {
+        $offline = $set;
+    }
+    return $offline;
+}
+
 /** Fetch a URL over HTTPS. Returns null on failure. */
 function ms_http_get(string $url, int $timeout = 30, ?string $saveto = null): ?string {
+    if (ms_offline()) {
+        return null; // Online checks are off: never touch the network.
+    }
     if (function_exists('curl_init')) {
         $ch = curl_init($url);
         $fh = null;
@@ -316,6 +333,9 @@ function ms_walk(string $dir, array $skipdirs = [], bool $followlinks = false): 
 
 /** Read the start of a file safely. */
 function ms_head(string $file, int $bytes = 4096): string {
+    if (!is_file($file)) {
+        return ''; // Folders, sockets and broken links have no content to read.
+    }
     $h = @fopen($file, 'rb');
     if (!$h) {
         return '';
@@ -1672,8 +1692,8 @@ function ms_check_permissions(MS_Report $r, MS_Moodle $m): void {
     $skip = array_filter([$dr, $m->root . '/.git', $m->root . '/node_modules']);
     foreach (ms_walk($m->root, $skip) as $f) {
         $st = @lstat($f);
-        if (!$st) {
-            continue;
+        if (!$st || is_link($f)) {
+            continue; // A symlink's own mode is always 0777; its target is checked where it lives.
         }
         $total++;
         $mode = $st['mode'];
@@ -1777,14 +1797,13 @@ function ms_worst(array $hits): string {
 // moodledata
 // ---------------------------------------------------------------------------
 
-function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
-    MS_CLI::section('moodledata');
-    $dr = realpath($m->dataroot());
-    if (!$dr || !is_dir($dr)) {
-        $r->note('moodledata (' . $m->dataroot() . ') was not readable; it was not scanned.');
-        return;
-    }
-    $allowed = [
+/**
+ * PHP files that Moodle itself writes into moodledata (caches, compiled templates, language packs).
+ *
+ * @return string[] regular expressions matched against the path relative to moodledata
+ */
+function ms_moodledata_generated(): array {
+    return [
         '#^\.htaccess$#', '#^temp/\.htaccess$#',
         '#^(?:cache|localcache)/bootstrap\.php$#', '#^muc/config\.php$#',
         '#^localcache/mustache/[^/]+/[^/]+/__Mustache_[0-9a-f]{32}\.php$#',
@@ -1794,6 +1813,31 @@ function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
         '#^lang/[a-z][a-z0-9_]*/[a-z][a-z0-9_]*\.php$#',
         '#^lang/[a-z][a-z0-9_]*/langconfig\.php$#',
     ];
+}
+
+/**
+ * Whether a moodledata path is one Moodle rebuilds itself.
+ *
+ * @param string $rel path relative to moodledata
+ * @return bool
+ */
+function ms_is_moodledata_generated(string $rel): bool {
+    foreach (ms_moodledata_generated() as $re) {
+        if (preg_match($re, $rel)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
+    MS_CLI::section('moodledata');
+    $dr = realpath($m->dataroot());
+    if (!$dr || !is_dir($dr)) {
+        $r->note('moodledata (' . $m->dataroot() . ') was not readable; it was not scanned.');
+        return;
+    }
+    $allowed = ms_moodledata_generated();
     $skip = [$dr . '/filedir', $dr . '/trashdir', $dr . '/sessions'];
     $deep = !empty($opts['deep']);
     if ($deep) {
@@ -2281,8 +2325,15 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
     if ($ref) {
         $refskip = [$ref . '/.git', $ref . '/node_modules'];
         $refidx = ms_index($ref, $refskip);
+        // Moodle's release packages include composer's vendor/ folder; the GitHub tag does not.
+        $refvendor = is_dir($ref . '/vendor');
+        $vendor = [];
         foreach ($site as $rel => $abs) {
             if ($rel === 'config.php' || $rel === '.complete') {
+                continue;
+            }
+            if (!$refvendor && ms_starts($rel, 'vendor/')) {
+                $vendor[$rel] = $abs;
                 continue;
             }
             if (!isset($refidx[$rel])) {
@@ -2290,6 +2341,14 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
             } else if (ms_files_differ($abs, $refidx[$rel])) {
                 $modified[$rel] = $abs;
             }
+        }
+        foreach ($vendor as $rel => $abs) {
+            if (ms_is_php_like($abs) && ($hits = ms_scan_file($abs, ['critical', 'high']))) {
+                $sigfound[$rel] = $hits;
+            }
+        }
+        if ($vendor) {
+            $r->note(count($vendor) . ' files in vendor/ (composer libraries) are not in the GitHub release, so they were checked with signatures instead.');
         }
         $r->meta['integrity_reference'] = $ref;
         $r->meta['integrity_files_compared'] = count($site);
@@ -2315,7 +2374,7 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
         });
         foreach ($sigfound as $rel => $hits) {
             $sev = ms_worst($hits);
-            $kind = isset($added[$rel]) ? 'Added' : 'Changed';
+            $kind = isset($added[$rel]) ? 'Added' : (isset($vendor[$rel]) ? 'Library' : 'Changed');
             $ev = array_map(function ($h) {
                 return $h[2] . ($h[3] ? ' — ' . $h[3] : '');
             }, $hits);
@@ -2375,7 +2434,7 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
             $txt = (string) @file_get_contents($abs);
             if (preg_match('/auto_(?:prepend|append)_file|AddType\s+application\/x-httpd-php|AddHandler\s+\S*php|SetHandler\s+\S*php|php_value\s+auto_/i', $txt, $mm)) {
                 $r->add('critical', 'Code', 'Web server override that runs extra PHP: ' . $rel, 'It contains "' . $mm[0] . '". Attackers use this to execute images or prepend a backdoor to every page.', 'Remove it and look for the file it points to.', [$abs]);
-            } else if ($b !== '.htaccess') {
+            } else if ($b !== '.htaccess' && !ms_starts($rel, 'vendor/')) {
                 $r->add('medium', 'Code', 'PHP settings override file in the code: ' . $rel, '', 'Remove it unless you added it.', [$abs]);
             }
         }
@@ -3127,6 +3186,7 @@ function ms_state_file(array $opts, MS_Moodle $m): string {
 }
 
 function ms_snapshot(MS_Moodle $m, array $opts): array {
+    ms_offline(!empty($opts['offline']));
     $snap = ['time' => time(), 'root' => $m->root, 'release' => $m->release, 'code' => [], 'data' => [], 'admins' => [], 'plugins' => [], 'cron' => [], 'config' => ''];
     $dr = realpath($m->dataroot()) ?: '';
     foreach (ms_walk($m->root, array_filter([$dr, $m->root . '/.git', $m->root . '/node_modules'])) as $f) {
@@ -3183,6 +3243,7 @@ function ms_snapshot(MS_Moodle $m, array $opts): array {
 }
 
 function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
+    ms_offline(!empty($opts['offline']));
     $sf = ms_state_file($opts, $m);
     if (!is_file($sf)) {
         $r->add('high', 'Watch', 'No baseline yet', 'Run "site-shield check" until it is clean, then "site-shield baseline".', '');
@@ -3221,6 +3282,22 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
             }
         }
         $base = $k === 'code' ? $m->root : $m->dataroot();
+        if ($k === 'data') {
+            // Moodle rebuilds its own caches (after a purge or upgrade): only their content matters.
+            $regen = array_filter(array_merge(array_keys($added), $changed), 'tool_siteshield\engine\ms_is_moodledata_generated');
+            foreach ($regen as $rel) {
+                $hits = ms_scan_file($base . '/' . $rel, ['critical', 'high']);
+                if ($hits) {
+                    $r->add('critical', 'Watch', 'Moodle cache file contains webshell code: ' . $rel,
+                        'Moodle writes this file itself, but it now holds patterns used by backdoors.',
+                        'Purge all caches, then find out how the code got there.', array_map(function ($h) {
+                            return $h[2] . ' — ' . $h[3];
+                        }, $hits));
+                }
+            }
+            $added = array_diff_key($added, array_flip($regen));
+            $changed = array_values(array_diff($changed, $regen));
+        }
         $plain = [];
         foreach (array_keys($added) as $rel) {
             $hits = ms_scan_file($base . '/' . $rel, ['critical', 'high', 'medium']);
@@ -3482,6 +3559,7 @@ TXT;
  * Run the full check and return the report. Also used by the Site Shield Moodle plugin.
  */
 function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
+    ms_offline(!empty($opts['offline']));
     $r = new MS_Report();
     $r->meta['host'] = gethostname();
     $r->meta['php'] = PHP_VERSION;
