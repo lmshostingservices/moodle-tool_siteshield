@@ -39,4 +39,16 @@ final class privacy_test extends \advanced_testcase {
         $this->assertContains('tool_siteshield_scan', $names);
         $this->assertContains('webhook', $names);
     }
+
+    /**
+     * Scan results are not linked to users, so no user has contexts or data to export.
+     */
+    public function test_no_user_data(): void {
+        $this->resetAfterTest();
+        $user = $this->getDataGenerator()->create_user();
+        $this->assertCount(0, provider::get_contexts_for_userid($user->id));
+        $userlist = new \core_privacy\local\request\userlist(\context_system::instance(), 'tool_siteshield');
+        provider::get_users_in_context($userlist);
+        $this->assertCount(0, $userlist);
+    }
 }

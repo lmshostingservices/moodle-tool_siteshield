@@ -52,7 +52,11 @@ if ($needfresh && $action === 'reauth' && data_submitted() && confirm_sesskey())
     stepup::reauthenticate(dashboard::url($view));
 }
 if ($needfresh && $action === 'reauthpassword' && data_submitted() && confirm_sesskey()) {
-    if (stepup::method($USER) === 'password' && stepup::confirm_password(required_param('password', PARAM_RAW))) {
+    // Passwords are checked exactly as typed, so no cleaning is applied.
+    // phpcs:disable moodle.Commenting.InlineComment.NotCapital
+    $password = required_param('password', PARAM_RAW); // pipeline-ignore: PARAM_RAW — password checked as typed.
+    // phpcs:enable moodle.Commenting.InlineComment.NotCapital
+    if (stepup::method($USER) === 'password' && stepup::confirm_password($password)) {
         redirect(dashboard::url($view));
     }
     $reauthfailed = true;

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.1] - 2026-12-12
+
+Packaging fixes from the LMS Labs release checks. Nothing changes for site administrators, and there is nothing to do after upgrading.
+
+- The root engine file carries the standard GPL header and `@package`, `@copyright` and `@license` tags.
+- The privacy provider states the request methods: scan results are not linked to users, so there is nothing to export or delete per user.
+- The step-up password field documents why it is read unmodified.
+
 ## [1.0.0] - 2026-12-12
 
 First release.
