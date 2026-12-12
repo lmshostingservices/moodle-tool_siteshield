@@ -1,0 +1,52 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/findings
+
+    Every finding of one report, filterable by severity.
+
+    Example context (json):
+    {
+        "hasreport": true, "sources": [{"name": "Server scan (root)", "active": true, "url": "#"}],
+        "tiles": [], "rows": [], "hasrows": false, "filtered": false, "clearurl": "#",
+        "notes": [{"text": "A note"}], "hasnotes": true, "when": "today", "source": "Server scan (root)", "sourcedesc": "Run as root."
+    }
+}}
+{{^hasreport}}{{> tool_siteshield/empty }}{{/hasreport}}
+{{#hasreport}}
+<div class="tss-toolbar">
+    <div>
+        <h3>{{source}}</h3>
+        <p class="tss-muted">{{sourcedesc}} · {{when}}</p>
+    </div>
+    {{#hassources}}
+    <div class="tss-segment" role="group">
+        {{#sources}}<a href="{{url}}" class="{{#active}}active{{/active}}"{{#active}} aria-current="true"{{/active}}>{{name}}</a>{{/sources}}
+    </div>
+    {{/hassources}}
+</div>
+{{> tool_siteshield/tiles }}
+{{#filtered}}<p><a class="btn mds-btn tss-btn tss-btn-ghost tss-btn-sm btn-ghost mds-btn--size-sm" href="{{clearurl}}"><i class="fa-solid fa-xmark" aria-hidden="true"></i>{{#str}} filter_clear, tool_siteshield {{/str}}</a></p>{{/filtered}}
+{{#rows}}{{> tool_siteshield/finding }}{{/rows}}
+{{^hasrows}}<div class="tss-card tss-allclear"><i class="fa-solid fa-circle-check" aria-hidden="true"></i><div><strong>{{#str}} findings_none, tool_siteshield {{/str}}</strong></div></div>{{/hasrows}}
+{{#hasnotes}}
+<div class="tss-card tss-notes">
+    <span class="tss-eyebrow">{{#str}} notes, tool_siteshield {{/str}}</span>
+    <ul>{{#notes}}<li>{{text}}</li>{{/notes}}</ul>
+</div>
+{{/hasnotes}}
+{{/hasreport}}

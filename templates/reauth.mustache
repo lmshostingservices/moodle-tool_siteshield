@@ -1,0 +1,51 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/reauth
+
+    Asks the person to prove who they are before details or actions.
+
+    Example context (json):
+    {"actionurl": "#", "sesskey": "abc", "minutes": 15, "password": true, "signin": false, "mfa": false, "failed": false}
+}}
+<div class="tss-card tss-empty tss-reauth">
+    <div class="tss-empty-icon" aria-hidden="true"><i class="fa-solid fa-user-lock"></i></div>
+    <h3>{{#str}} reauth_title, tool_siteshield {{/str}}</h3>
+    <p>{{#str}} reauth_desc, tool_siteshield, {{minutes}} {{/str}}</p>
+    {{#password}}
+    <form method="post" action="{{actionurl}}">
+        <input type="hidden" name="sesskey" value="{{sesskey}}">
+        <input type="hidden" name="action" value="reauthpassword">
+        <div class="mds-input tss-reauth-field">
+            <label class="mds-input-label form-label" for="tool-siteshield-password">{{#str}} password, moodle {{/str}}</label>
+            <div class="mds-input-field-wrapper">
+                <input class="mds-input-field form-control{{#failed}} is-invalid{{/failed}}" type="password" id="tool-siteshield-password" name="password" autocomplete="current-password" required {{#failed}}aria-invalid="true" aria-describedby="tool-siteshield-password-error"{{/failed}}>
+            </div>
+            {{#failed}}<div class="invalid-feedback d-block" id="tool-siteshield-password-error">{{#str}} reauth_wrong, tool_siteshield {{/str}}</div>{{/failed}}
+        </div>
+        <button type="submit" class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-lg"><i class="fa-solid fa-lock-open" aria-hidden="true"></i>{{#str}} reauth_confirm, tool_siteshield {{/str}}</button>
+    </form>
+    {{/password}}
+    {{#signin}}
+    <p class="tss-muted">{{#mfa}}{{#str}} reauth_signin_mfa, tool_siteshield {{/str}}{{/mfa}}{{^mfa}}{{#str}} reauth_signin_sso, tool_siteshield {{/str}}{{/mfa}}</p>
+    <form method="post" action="{{actionurl}}">
+        <input type="hidden" name="sesskey" value="{{sesskey}}">
+        <input type="hidden" name="action" value="reauth">
+        <button type="submit" class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-lg"><i class="fa-solid fa-right-to-bracket" aria-hidden="true"></i>{{#str}} reauth_button, tool_siteshield {{/str}}</button>
+    </form>
+    {{/signin}}
+</div>

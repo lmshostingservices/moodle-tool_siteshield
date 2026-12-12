@@ -1,0 +1,90 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/monitor
+
+    Live watch, alerts, root scan set-up and score history.
+
+    Example context (json):
+    {
+        "baseline": "today", "hasbaseline": true, "lastwatch": "today", "watchwhen": "today", "rows": [], "hasrows": false,
+        "history": [{"when": "today", "score": 80, "height": 80, "serious": 0, "tone": "success"}], "hashistory": true,
+        "notify": true, "webhook": false, "canmanage": true, "sesskey": "abc", "actionurl": "#", "settingsurl": "#",
+        "rootcommand": "sudo php site-shield.php check --publish", "cronline": "17 3 * * * root php ...",
+        "rootinstall": "sudo install ...", "clibaseline": "php cli/baseline.php", "fingerprint": "4838 9512 3C7C 1E19 0341", "pinned": "today"
+    }
+}}
+<div class="tss-grid">
+    <section class="tss-col-main">
+        <div class="tss-card">
+            <div class="tss-section-head">
+                <h3><i class="fa-solid fa-satellite-dish" aria-hidden="true"></i> {{#str}} monitor_watch, tool_siteshield {{/str}}</h3>
+                <span class="tss-pill {{#hasbaseline}}tss-pill-done{{/hasbaseline}}{{^hasbaseline}}tss-pill-todo{{/hasbaseline}}">{{#hasbaseline}}{{#str}} watch_on, tool_siteshield {{/str}}{{/hasbaseline}}{{^hasbaseline}}{{#str}} watch_off, tool_siteshield {{/str}}{{/hasbaseline}}</span>
+            </div>
+            <p class="tss-muted">{{#str}} monitor_watch_desc, tool_siteshield {{/str}}</p>
+            <dl class="tss-facts">
+                <div><dt>{{#str}} baseline_title, tool_siteshield {{/str}}</dt><dd>{{#hasbaseline}}{{baseline}}{{/hasbaseline}}{{^hasbaseline}}{{#str}} baseline_none, tool_siteshield {{/str}}{{/hasbaseline}}</dd></div>
+                <div><dt>{{#str}} monitor_lastwatch, tool_siteshield {{/str}}</dt><dd>{{lastwatch}}{{^lastwatch}}–{{/lastwatch}}</dd></div>
+            </dl>
+            <h4>{{#str}} monitor_changes, tool_siteshield {{/str}}{{#watchwhen}} <span class="tss-muted">· {{watchwhen}}</span>{{/watchwhen}}</h4>
+            {{#rows}}{{> tool_siteshield/finding }}{{/rows}}
+            {{^hasrows}}<p class="tss-ok-line"><i class="fa-solid fa-circle-check" aria-hidden="true"></i>{{#str}} monitor_nochanges, tool_siteshield {{/str}}</p>{{/hasrows}}
+            <h4>{{#str}} baseline_accept, tool_siteshield {{/str}}</h4>
+            <p class="tss-muted">{{#str}} baseline_accept_desc, tool_siteshield {{/str}}</p>
+            <pre class="tss-wrap" tabindex="0">{{clibaseline}}</pre>
+        </div>
+        <div class="tss-card">
+            <h3><i class="fa-solid fa-server" aria-hidden="true"></i> {{#str}} monitor_root, tool_siteshield {{/str}}</h3>
+            <p class="tss-muted">{{#str}} monitor_root_desc, tool_siteshield {{/str}}</p>
+            <h4>{{#str}} monitor_root_install, tool_siteshield {{/str}}</h4>
+            <pre class="tss-wrap" tabindex="0">{{rootinstall}}</pre>
+            <h4>{{#str}} monitor_root_schedule, tool_siteshield {{/str}}</h4>
+            <pre class="tss-wrap" tabindex="0">{{cronline}}</pre>
+            <h4>{{#str}} monitor_key, tool_siteshield {{/str}}</h4>
+            {{#fingerprint}}
+            <p><code class="tss-fingerprint">{{fingerprint}}</code></p>
+            <p class="tss-muted">{{#str}} monitor_key_desc, tool_siteshield, {{pinned}} {{/str}}</p>
+            {{#canmanage}}
+            <form method="post" action="{{actionurl}}" class="tss-inline-form">
+                <input type="hidden" name="sesskey" value="{{sesskey}}">
+                <input type="hidden" name="action" value="unpin">
+                <button type="submit" class="btn mds-btn tss-btn tss-btn-secondary btn-secondary mds-btn--size-md"><i class="fa-solid fa-key" aria-hidden="true"></i>{{#str}} monitor_unpin, tool_siteshield {{/str}}</button>
+            </form>
+            {{/canmanage}}
+            {{/fingerprint}}
+            {{^fingerprint}}<p class="tss-muted">{{#str}} monitor_key_none, tool_siteshield {{/str}}</p>{{/fingerprint}}
+        </div>
+    </section>
+    <aside class="tss-col-side">
+        <div class="tss-card">
+            <h3><i class="fa-solid fa-bell" aria-hidden="true"></i> {{#str}} monitor_alerts, tool_siteshield {{/str}}</h3>
+            <p class="tss-muted">{{#notify}}{{#str}} monitor_alerts_admins, tool_siteshield {{/str}}{{/notify}}{{^notify}}{{#str}} monitor_alerts_off, tool_siteshield {{/str}}{{/notify}}</p>
+            {{#webhook}}<p class="tss-muted">{{#str}} monitor_alerts_webhook, tool_siteshield {{/str}}</p>{{/webhook}}
+            {{#settingsurl}}
+            <a class="btn mds-btn tss-btn tss-btn-secondary tss-btn-block btn-secondary mds-btn--size-md" href="{{settingsurl}}">{{#str}} settings, tool_siteshield {{/str}}</a>
+            {{/settingsurl}}
+        </div>
+        {{#hashistory}}
+        <div class="tss-card">
+            <h3>{{#str}} history, tool_siteshield {{/str}}</h3>
+            <div class="tss-bars">
+                {{#history}}<span class="tss-bar tss-bar-{{tone}}" style="height: {{height}}%" title="{{when}}: {{score}}/100"></span>{{/history}}
+            </div>
+        </div>
+        {{/hashistory}}
+    </aside>
+</div>

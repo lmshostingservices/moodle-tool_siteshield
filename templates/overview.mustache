@@ -1,0 +1,118 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/overview
+
+    Dashboard overview: score, counts, top issues, scan status, current threats, LMS Labs panel.
+
+    Example context (json):
+    {
+        "hasreport": true, "canmanage": true, "sesskey": "abc", "actionurl": "#", "queued": false,
+        "hero": {"score": 42, "verdict": "Exposed", "verdictdesc": "Serious gaps.", "tone": "warning", "circ": 326.7, "dash": 137.2},
+        "source": "Server scan (root)", "sourcetime": "12/12/26, 03:00",
+        "tiles": [], "top": [], "hastop": false, "locked": false, "partial": true, "moreserious": "", "findingsurl": "#",
+        "insite": {"done": true, "when": "today", "score": 70}, "server": {"done": false, "command": "sudo php ..."},
+        "watch": {"on": true, "baseline": "today", "last": "today", "serious": 0},
+        "threats": [{"title": "PHP2Shell", "text": "Pre-auth RCE", "tag": "No login needed"}],
+        "monitorurl": "#", "hardenurl": "#", "promo": null
+    }
+}}
+{{^hasreport}}{{> tool_siteshield/empty }}{{/hasreport}}
+{{#hasreport}}
+<section class="tss-card tss-hero tss-tone-{{hero.tone}}">
+    <div class="tss-ring" role="img" aria-label="{{hero.score}} / 100">
+        <svg width="132" height="132" viewBox="0 0 132 132" aria-hidden="true">
+            <circle cx="66" cy="66" r="52" class="tss-ring-track"/>
+            <circle cx="66" cy="66" r="52" class="tss-ring-value" stroke-dasharray="{{hero.dash}} {{hero.circ}}"/>
+        </svg>
+        <div class="tss-ring-label"><strong>{{hero.score}}</strong><span>/ 100</span></div>
+    </div>
+    <div class="tss-hero-text">
+        <span class="tss-eyebrow">{{source}} · {{sourcetime}}</span>
+        <h3 class="tss-verdict">{{hero.verdict}}</h3>
+        <p>{{hero.verdictdesc}}</p>
+    </div>
+    <div class="tss-hero-actions">
+        {{#queued}}<span class="tss-pill tss-pill-info"><i class="fa-solid fa-clock" aria-hidden="true"></i>{{#str}} scan_running, tool_siteshield {{/str}}</span>{{/queued}}
+        {{^queued}}{{#canmanage}}
+        <form method="post" action="{{actionurl}}">
+            <input type="hidden" name="sesskey" value="{{sesskey}}">
+            <input type="hidden" name="action" value="scan">
+            <button type="submit" class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-md"><i class="fa-solid fa-rotate" aria-hidden="true"></i>{{#str}} scan_now, tool_siteshield {{/str}}</button>
+        </form>
+        {{/canmanage}}{{/queued}}
+        <a class="btn mds-btn tss-btn tss-btn-secondary btn-secondary mds-btn--size-md" href="{{hardenurl}}"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i>{{#str}} tab_harden, tool_siteshield {{/str}}</a>
+    </div>
+</section>
+
+{{> tool_siteshield/tiles }}
+
+<div class="tss-grid">
+    <div class="tss-col-main">
+        {{#hastop}}
+        <div class="tss-section-head">
+            <h3>{{#str}} top_title, tool_siteshield {{/str}}</h3>
+            <a href="{{findingsurl}}">{{#str}} view_all, tool_siteshield {{/str}} <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a>
+        </div>
+        {{#top}}{{> tool_siteshield/finding }}{{/top}}
+        {{#moreserious}}<a class="tss-more" href="{{findingsurl}}">{{moreserious}}</a>{{/moreserious}}
+        {{/hastop}}
+        {{#locked}}
+        <div class="tss-card tss-allclear tss-locked"><i class="fa-solid fa-user-lock" aria-hidden="true"></i><div><strong>{{#str}} locked_title, tool_siteshield {{/str}}</strong><p>{{#str}} locked_desc, tool_siteshield {{/str}}</p><a class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-md" href="{{findingsurl}}"><i class="fa-solid fa-right-to-bracket" aria-hidden="true"></i>{{#str}} locked_button, tool_siteshield {{/str}}</a></div></div>
+        {{/locked}}
+        {{^hastop}}{{^locked}}
+        <div class="tss-card tss-allclear"><i class="fa-solid fa-circle-check" aria-hidden="true"></i><div><strong>{{hero.verdict}}</strong><p>{{hero.verdictdesc}}</p>{{#partial}}<p class="tss-muted">{{#str}} verdict_partial, tool_siteshield {{/str}}</p>{{/partial}}</div></div>
+        {{/locked}}{{/hastop}}
+    </div>
+    <aside class="tss-col-side">
+        <div class="tss-card tss-status">
+            <div class="tss-status-row">
+                <span class="tss-status-icon{{#server.done}} ok{{/server.done}}" aria-hidden="true"><i class="fa-solid fa-server"></i></span>
+                <div><strong>{{#str}} source_server, tool_siteshield {{/str}}</strong>
+                    <span class="tss-muted">{{#server.done}}{{server.when}} · {{server.score}}/100{{/server.done}}{{^server.done}}{{#str}} source_server_desc, tool_siteshield {{/str}}{{/server.done}}</span></div>
+            </div>
+            {{^server.done}}<code class="tss-cmd">{{server.command}}</code>{{/server.done}}
+            <div class="tss-status-row">
+                <span class="tss-status-icon{{#insite.done}} ok{{/insite.done}}" aria-hidden="true"><i class="fa-solid fa-magnifying-glass"></i></span>
+                <div><strong>{{#str}} source_insite, tool_siteshield {{/str}}</strong>
+                    <span class="tss-muted">{{#insite.done}}{{insite.when}} · {{insite.score}}/100{{/insite.done}}{{^insite.done}}{{#str}} next_scan, tool_siteshield {{/str}}{{/insite.done}}</span></div>
+            </div>
+            <div class="tss-status-row">
+                <span class="tss-status-icon{{#watch.on}} ok{{/watch.on}}" aria-hidden="true"><i class="fa-solid fa-satellite-dish"></i></span>
+                <div><strong>{{#str}} monitor_watch, tool_siteshield {{/str}}: {{#watch.on}}{{#str}} watch_on, tool_siteshield {{/str}}{{/watch.on}}{{^watch.on}}{{#str}} watch_off, tool_siteshield {{/str}}{{/watch.on}}</strong>
+                    <span class="tss-muted">{{#watch.last}}{{#str}} monitor_lastwatch, tool_siteshield {{/str}}: {{watch.last}}{{/watch.last}}{{^watch.last}}{{#str}} baseline_none, tool_siteshield {{/str}}{{/watch.last}}</span></div>
+            </div>
+            <a class="btn mds-btn tss-btn tss-btn-secondary tss-btn-block btn-secondary mds-btn--size-md" href="{{monitorurl}}">{{#str}} tab_monitor, tool_siteshield {{/str}}</a>
+        </div>
+    </aside>
+</div>
+{{/hasreport}}
+
+<section class="tss-threats">
+    <h3>{{#str}} threats_title, tool_siteshield {{/str}}</h3>
+    <div class="tss-threat-grid">
+        {{#threats}}
+        <article class="tss-card tss-threat">
+            <span class="tss-tag">{{tag}}</span>
+            <h4>{{title}}</h4>
+            <p>{{text}}</p>
+        </article>
+        {{/threats}}
+    </div>
+</section>
+
+{{#promo}}{{> tool_siteshield/promo }}{{/promo}}

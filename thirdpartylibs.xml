@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<libraries>
+    <library>
+        <location>lib/engine</location>
+        <name>Site Shield scanner engine</name>
+        <description>Stand-alone server scanner (also runs as root from the command line, outside Moodle).</description>
+        <version>1.0.0</version>
+        <license>GPL</license>
+        <licenseversion>3.0+</licenseversion>
+        <repository>https://github.com/lmshostingservices/moodle-tool_siteshield</repository>
+        <copyrights>
+            <copyright>2026 LMS Hosting Services</copyright>
+        </copyrights>
+    </library>
+</libraries>

@@ -1,0 +1,49 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/finding
+
+    One finding, expandable.
+
+    Example context (json):
+    {
+        "id": "f1", "severity": "critical", "sevlabel": "Critical", "sevicon": "fa-circle-exclamation",
+        "title": "Known backdoor plugin present", "area": "Plugins", "detail": "Why it matters.", "fix": "What to do.",
+        "evidence": [{"text": "/var/www/moodle/local/moodle_webshell"}], "hasevidence": true, "more": "",
+        "open": true, "hasbody": true
+    }
+}}
+<details class="tss-finding tss-sev-{{severity}}"{{#open}} open{{/open}}>
+    <summary>
+        <span class="mds-badge tss-badge tss-badge-{{severity}}"><i class="fa-solid {{sevicon}}" aria-hidden="true"></i>{{sevlabel}}</span>
+        <span class="tss-finding-title">{{title}}</span>
+        <span class="tss-finding-area">{{area}}</span>
+        {{#hasbody}}<i class="fa-solid fa-chevron-down tss-caret" aria-hidden="true"></i>{{/hasbody}}
+    </summary>
+    {{#hasbody}}
+    <div class="tss-finding-body">
+        {{#detail}}<p class="tss-detail">{{detail}}</p>{{/detail}}
+        {{#hasevidence}}
+        <div class="tss-evidence" role="group" aria-label="{{#str}} evidence, tool_siteshield {{/str}}">
+            {{#evidence}}<code>{{text}}</code>{{/evidence}}
+            {{#more}}<span class="tss-muted">{{more}}</span>{{/more}}
+        </div>
+        {{/hasevidence}}
+        {{#fix}}<div class="tss-fix"><span class="tss-eyebrow">{{#str}} fix, tool_siteshield {{/str}}</span>{{fix}}</div>{{/fix}}
+    </div>
+    {{/hasbody}}
+</details>

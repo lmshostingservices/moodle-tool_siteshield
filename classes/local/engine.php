@@ -1,0 +1,219 @@
+<?php
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+
+namespace tool_siteshield\local;
+
+/**
+ * Bridge between Moodle and the stand-alone Site Shield scanner engine.
+ *
+ * The engine lives in lib/engine/site-shield.php so the same file can be run by root from the command line,
+ * outside Moodle, for the full server scan. Inside Moodle it runs from scheduled and ad hoc tasks only,
+ * never during a page request.
+ *
+ * @package    tool_siteshield
+ * @copyright  2026 LMS Hosting Services <https://lms-labs.com>
+ * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+class engine {
+    /** @var string Folder in moodledata shared with the root server scan. */
+    const DATADIR = 'siteshield';
+
+    /**
+     * Load the engine as a library.
+     *
+     * @return void
+     */
+    public static function load(): void {
+        if (!defined('SITESHIELD_LIBRARY')) {
+            define('SITESHIELD_LIBRARY', true);
+        }
+        require_once(self::path());
+        \tool_siteshield\engine\MS_CLI::$quiet = true;
+        \tool_siteshield\engine\MS_CLI::$color = false;
+    }
+
+    /**
+     * Absolute path of the engine file.
+     *
+     * @return string
+     */
+    public static function path(): string {
+        return dirname(__DIR__, 2) . '/lib/engine/site-shield.php';
+    }
+
+    /**
+     * Engine version.
+     *
+     * @return string
+     */
+    public static function version(): string {
+        self::load();
+        return \tool_siteshield\engine\MS_VERSION;
+    }
+
+    /**
+     * Folder for state shared between the plugin and the root scan.
+     *
+     * @return string
+     */
+    public static function datadir(): string {
+        global $CFG;
+        $dir = $CFG->dataroot . '/' . self::DATADIR;
+        if (!is_dir($dir)) {
+            @mkdir($dir, $CFG->directorypermissions ?? 02770, true);
+        }
+        return $dir;
+    }
+
+    /**
+     * The Moodle installation as the engine sees it (read from disk, not from $CFG).
+     *
+     * @return \tool_siteshield\engine\MS_Moodle
+     */
+    public static function moodle(): \tool_siteshield\engine\MS_Moodle {
+        global $CFG;
+        self::load();
+        $root = \tool_siteshield\engine\MS_Moodle::locate($CFG->dirroot) ?? $CFG->dirroot;
+        return new \tool_siteshield\engine\MS_Moodle($root);
+    }
+
+    /**
+     * Options passed to the engine, from the plugin settings.
+     *
+     * @return array
+     */
+    protected static function options(): array {
+        $opts = [
+            'state' => self::datadir() . '/state',
+            'skip' => 'logs',
+            'days' => 30,
+        ];
+        if (!get_config('tool_siteshield', 'online')) {
+            $opts['offline'] = true;
+        }
+        return $opts;
+    }
+
+    /**
+     * Run the in-site scan.
+     *
+     * @return array report
+     */
+    public static function scan(): array {
+        self::load();
+        \core_php_time_limit::raise(1800);
+        raise_memory_limit(MEMORY_HUGE);
+        $report = \tool_siteshield\engine\ms_run_check(self::moodle(), self::options());
+        return \tool_siteshield\engine\ms_report_array($report);
+    }
+
+    /**
+     * Compare the site with the saved baseline.
+     *
+     * @return array report
+     */
+    public static function watch(): array {
+        self::load();
+        \core_php_time_limit::raise(600);
+        $m = self::moodle();
+        $r = new \tool_siteshield\engine\MS_Report();
+        $r->meta['time'] = time();
+        \tool_siteshield\engine\ms_watch($m, self::options(), $r);
+        return \tool_siteshield\engine\ms_report_array($r);
+    }
+
+    /**
+     * Save the current state as the baseline.
+     *
+     * @return array summary counts
+     */
+    public static function baseline(): array {
+        self::load();
+        \core_php_time_limit::raise(600);
+        $m = self::moodle();
+        $opts = self::options();
+        $snap = \tool_siteshield\engine\ms_snapshot($m, $opts);
+        $file = \tool_siteshield\engine\ms_state_file($opts, $m);
+        file_put_contents($file, json_encode($snap));
+        @chmod($file, 0640);
+        return ['code' => count($snap['code']), 'data' => count($snap['data']), 'admins' => count($snap['admins']),
+            'plugins' => count($snap['plugins']), 'time' => $snap['time']];
+    }
+
+    /**
+     * When the baseline was saved, or 0.
+     *
+     * @return int
+     */
+    public static function baseline_time(): int {
+        self::load();
+        $file = \tool_siteshield\engine\ms_state_file(self::options(), self::moodle());
+        return is_file($file) ? (int) filemtime($file) : 0;
+    }
+
+    /**
+     * The latest root-level server scan published with "site-shield check --publish", if its signature checks out.
+     *
+     * @return array|null
+     */
+    public static function server_report(): ?array {
+        return serverlink::read()['report'];
+    }
+
+    /**
+     * Build the hardening kit for this site and return it as a ZIP file path.
+     *
+     * @return string
+     */
+    public static function hardening_zip(): string {
+        self::load();
+        $dir = make_request_directory();
+        $kit = \tool_siteshield\engine\ms_harden(self::moodle(), ['out' => $dir . '/site-shield-hardening']);
+        $files = [];
+        $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($kit, \FilesystemIterator::SKIP_DOTS));
+        foreach ($it as $f) {
+            $files['site-shield-hardening/' . substr($f->getPathname(), strlen($kit) + 1)] = $f->getPathname();
+        }
+        // The engine itself, so the root scan can be run straight from the kit.
+        $files['site-shield-hardening/site-shield.php'] = self::path();
+        $zip = $dir . '/site-shield-hardening.zip';
+        $packer = get_file_packer('application/zip');
+        $packer->archive_to_pathname($files, $zip);
+        return $zip;
+    }
+
+    /**
+     * Read one generated hardening file (for showing snippets on the page).
+     *
+     * @return array name => content
+     */
+    public static function hardening_snippets(): array {
+        self::load();
+        $dir = make_request_directory();
+        $kit = \tool_siteshield\engine\ms_harden(self::moodle(), ['out' => $dir . '/kit']);
+        $out = [];
+        $files = [
+            'php/99-site-shield.ini', 'moodle/config-additions.php', 'nginx/site-shield.conf', 'nginx/site-shield-http.conf',
+            'apache/site-shield.conf', 'modsecurity/site-shield.conf', 'scripts/lock-permissions.sh', 'firewall/web-egress.nft',
+        ];
+        foreach ($files as $rel) {
+            if (is_file($kit . '/' . $rel)) {
+                $out[$rel] = (string) file_get_contents($kit . '/' . $rel);
+            }
+        }
+        return $out;
+    }
+}

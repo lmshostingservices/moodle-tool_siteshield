@@ -1,0 +1,63 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/harden
+
+    Ten-step hardening plan with live status and ready-made files for this server.
+
+    Example context (json):
+    {
+        "done": 3, "total": 10, "percent": 30, "canmanage": true, "kiturl": "#", "hasreport": true,
+        "steps": [{"number": 1, "key": "php", "title": "Update PHP", "text": "Why.", "closes": "Closes: PHP2Shell",
+            "status": "todo", "statuslabel": "To do", "isdone": false, "file": "php/99-site-shield.ini", "snippet": "x = 1",
+            "hassnippet": true, "open": true}]
+    }
+}}
+<section class="tss-card tss-plan-head">
+    <div>
+        <span class="tss-eyebrow">{{#str}} tab_harden, tool_siteshield {{/str}}</span>
+        <h3>{{done}} / {{total}}</h3>
+        <div class="tss-progress" role="progressbar" aria-valuenow="{{percent}}" aria-valuemin="0" aria-valuemax="100"><span style="width: {{percent}}%"></span></div>
+    </div>
+    {{#canmanage}}
+    <div class="tss-plan-kit">
+        <a class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-md" href="{{kiturl}}"><i class="fa-solid fa-download" aria-hidden="true"></i>{{#str}} download_kit, tool_siteshield {{/str}}</a>
+        <span class="tss-muted">{{#str}} download_kit_desc, tool_siteshield {{/str}}</span>
+    </div>
+    {{/canmanage}}
+</section>
+<ol class="tss-steps">
+    {{#steps}}
+    <li>
+        <details class="tss-step tss-step-{{status}}"{{#open}} open{{/open}}>
+            <summary>
+                <span class="tss-step-n" aria-hidden="true">{{#isdone}}<i class="fa-solid fa-check"></i>{{/isdone}}{{^isdone}}{{number}}{{/isdone}}</span>
+                <span class="tss-step-title"><strong>{{title}}</strong><span>{{closes}}</span></span>
+                <span class="tss-pill tss-pill-{{status}}">{{statuslabel}}</span>
+                <i class="fa-solid fa-chevron-down tss-caret" aria-hidden="true"></i>
+            </summary>
+            <div class="tss-step-body">
+                <p>{{text}}</p>
+                {{#hassnippet}}
+                <div class="tss-file"><span class="tss-file-name"><i class="fa-solid fa-file-code" aria-hidden="true"></i>{{file}}</span>
+                <pre tabindex="0">{{snippet}}</pre></div>
+                {{/hassnippet}}
+            </div>
+        </details>
+    </li>
+    {{/steps}}
+</ol>

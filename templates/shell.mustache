@@ -1,0 +1,70 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/shell
+
+    Page frame: brand header, tabs, content and the LMS Labs strip.
+
+    Example context (json):
+    {
+        "logourl": "https://example.com/logo.png", "settingsurl": "#", "version": "1.0.0",
+        "hastabs": true, "tabs": [{"key": "overview", "name": "Overview", "url": "#", "active": true, "icon": "fa-gauge", "badge": 3}],
+        "promo": null, "content": "<p>Content</p>"
+    }
+}}
+<div class="tss" id="tool-siteshield">
+    <header class="tss-head">
+        <div class="tss-brand">
+            <div class="tss-mark" aria-hidden="true"><i class="fa-solid fa-shield-halved"></i></div>
+            <div>
+                <h2 class="tss-title">{{#str}} pluginname, tool_siteshield {{/str}}</h2>
+                <p class="tss-tagline">{{#str}} tagline, tool_siteshield {{/str}}</p>
+            </div>
+        </div>
+        <div class="tss-head-actions">
+            <a class="tss-byline" href="https://lms-labs.com/" target="_blank" rel="noopener">
+                <span>{{#str}} broughtby, tool_siteshield {{/str}}</span>
+                <img src="{{logourl}}" alt="{{#str}} lmslabs, tool_siteshield {{/str}}">
+            </a>
+            {{#settingsurl}}
+            <a class="btn mds-btn tss-btn tss-btn-secondary btn-secondary mds-btn--size-md" href="{{settingsurl}}"><i class="fa-solid fa-gear" aria-hidden="true"></i>{{#str}} settings, tool_siteshield {{/str}}</a>
+            {{/settingsurl}}
+        </div>
+    </header>
+    {{#hastabs}}
+    <nav class="tss-tabs" aria-label="{{#str}} pluginname, tool_siteshield {{/str}}">
+        {{#tabs}}
+        <a href="{{url}}" class="tss-tab{{#active}} active{{/active}}" {{#active}}aria-current="page"{{/active}}><i class="fa-solid {{icon}}" aria-hidden="true"></i>{{name}}{{#badge}}<span class="tss-count">{{badge}}</span>{{/badge}}</a>
+        {{/tabs}}
+    </nav>
+    {{/hastabs}}
+    <div class="tss-main">
+        {{{content}}}
+    </div>
+    {{#promo}}
+    <aside class="tss-strip" aria-label="{{#str}} promo_label, tool_siteshield {{/str}}">
+        <img src="{{logourl}}" alt="{{#str}} lmslabs, tool_siteshield {{/str}}">
+        <span class="tss-strip-text">{{#str}} promo_strip, tool_siteshield {{/str}}</span>
+        <span class="tss-strip-links">
+            <a class="tss-chip" href="{{marketplace}}" target="_blank" rel="noopener"><i class="fa-solid fa-store" aria-hidden="true"></i>{{#str}} promo_marketplace, tool_siteshield {{/str}}</a>
+            <a class="tss-chip" href="{{youtube}}" target="_blank" rel="noopener"><i class="fa-brands fa-youtube tss-yt" aria-hidden="true"></i>{{#str}} promo_youtube, tool_siteshield {{/str}}</a>
+            <a class="tss-chip" href="{{website}}" target="_blank" rel="noopener"><i class="fa-solid fa-globe" aria-hidden="true"></i>{{#str}} promo_website, tool_siteshield {{/str}}</a>
+        </span>
+    </aside>
+    {{/promo}}
+    <p class="tss-foot">{{#str}} pluginname, tool_siteshield {{/str}} {{version}} · LMS Labs</p>
+</div>

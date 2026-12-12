@@ -1,0 +1,52 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template tool_siteshield/promo
+
+    "More from LMS Labs": featured plugins and links. Every image ships with the plugin.
+
+    Example context (json):
+    {
+        "logourl": "https://example.com/logo.png", "website": "https://lms-labs.com/", "plugins": "https://lms-labs.com/plugins",
+        "marketplace": "https://marketplace.moodle.com/user/31", "youtube": "https://www.youtube.com/@LMSHostingServices",
+        "tiles": [{"name": "AI Essay Grader", "text": "Rubric-based marking", "icon": "fa-pen-nib", "colour": "c1", "url": "#"}]
+    }
+}}
+<section class="tss-promo" aria-label="{{#str}} promo_label, tool_siteshield {{/str}}">
+    <div class="tss-promo-head">
+        <div>
+            <span class="tss-eyebrow">{{#str}} promo_label, tool_siteshield {{/str}}</span>
+            <h3>{{#str}} promo_headline, tool_siteshield {{/str}}</h3>
+            <p>{{#str}} promo_lead, tool_siteshield {{/str}}</p>
+        </div>
+        <a href="{{website}}" target="_blank" rel="noopener" class="tss-promo-logo"><img src="{{logourl}}" alt="{{#str}} lmslabs, tool_siteshield {{/str}}"></a>
+    </div>
+    <div class="tss-promo-tiles">
+        {{#tiles}}
+        <a class="tss-ptile" href="{{url}}" target="_blank" rel="noopener">
+            <span class="tss-ptile-icon tss-{{colour}}" aria-hidden="true"><i class="fa-solid {{icon}}"></i></span>
+            <span class="tss-ptile-text"><strong>{{name}}</strong><span>{{text}}</span></span>
+        </a>
+        {{/tiles}}
+    </div>
+    <div class="tss-promo-links">
+        <a class="tss-chip" href="{{marketplace}}" target="_blank" rel="noopener"><i class="fa-solid fa-store" aria-hidden="true"></i>{{#str}} promo_marketplace, tool_siteshield {{/str}}</a>
+        <a class="tss-chip" href="{{youtube}}" target="_blank" rel="noopener"><i class="fa-brands fa-youtube tss-yt" aria-hidden="true"></i>{{#str}} promo_youtube, tool_siteshield {{/str}}</a>
+        <a class="tss-chip" href="{{website}}" target="_blank" rel="noopener"><i class="fa-solid fa-globe" aria-hidden="true"></i>{{#str}} promo_website, tool_siteshield {{/str}}</a>
+        <a class="btn mds-btn tss-btn tss-btn-primary tss-promo-cta btn-primary mds-btn--size-md" href="{{plugins}}" target="_blank" rel="noopener">{{#str}} promo_seeall, tool_siteshield {{/str}}<i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
+    </div>
+</section>
