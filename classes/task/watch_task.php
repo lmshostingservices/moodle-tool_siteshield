@@ -48,8 +48,29 @@ class watch_task extends \core\task\scheduled_task {
         if ($link['issues']) {
             notifier::process(['findings' => $link['issues']], 'watch');
         }
-        if (!engine::baseline_time()) {
-            mtrace('Site Shield: no baseline yet; the first scan creates one.');
+        $state = engine::baseline_state();
+        if ($state === 'none') {
+            mtrace('Site Shield: no baseline yet; the first clean scan records one.');
+            return;
+        }
+        if ($state !== 'ok') {
+            // Deleting or editing the baseline is how an attacker would make the watch go quiet.
+            $finding = [
+                'id' => 'baseline-' . $state,
+                'severity' => 'high',
+                'area' => get_string('serverlink_area', 'tool_siteshield'),
+                'title' => get_string('baseline_' . $state, 'tool_siteshield'),
+                'detail' => get_string('baseline_tampered_desc', 'tool_siteshield'),
+                'fix' => get_string('baseline_tampered_fix', 'tool_siteshield'),
+                'evidence' => [],
+            ];
+            $report = ['findings' => [$finding], 'counts' => ['critical' => 0, 'high' => 1, 'medium' => 0, 'low' => 0,
+                'info' => 0, 'pass' => 0], 'score' => 90, 'verdict' => 'Exposed', 'meta' => ['time' => time()], 'notes' => []];
+            store::save('watch', $report);
+            set_config('lastwatch', time(), 'tool_siteshield');
+            set_config('lastwatchserious', 1, 'tool_siteshield');
+            $sent = notifier::process($report, 'watch');
+            mtrace("Site Shield watch: the baseline is {$state}; {$sent} new alert(s).");
             return;
         }
         $report = engine::watch();

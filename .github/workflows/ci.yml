@@ -33,8 +33,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Lowest and highest PHP supported by each branch. The middle versions
-        # cost minutes without telling you anything the boundaries do not.
         # Each branch runs its own lowest and highest supported PHP, taken from
         # moodledev.io: 4.4 and 4.5 are PHP 8.1-8.3, 5.0 and 5.1 are 8.2-8.4,
         # 5.2 raised the minimum to 8.3. The middle versions cost minutes
@@ -63,12 +61,12 @@ jobs:
 
     steps:
       - name: Check out repository code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: plugin
 
       - name: Setup PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           extensions: zip, gd, xmlrpc, soap
@@ -95,7 +93,6 @@ jobs:
         run: moodle-plugin-ci phplint
 
       - name: PHP Mess Detector
-        continue-on-error: true
         if: ${{ always() }}
         run: moodle-plugin-ci phpmd
 
@@ -147,7 +144,7 @@ jobs:
       - name: Upload Grunt output
         if: ${{ failure() }}
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: grunt-build-${{ matrix.php }}-${{ matrix.moodle-branch }}-${{ matrix.database }}
           path: ${{ env.AMD_BUILD_PATH }}
@@ -163,7 +160,7 @@ jobs:
 
       - name: Upload Behat Faildump
         if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Behat Faildump (${{ join(matrix.*, ', ') }})
           path: ${{ github.workspace }}/moodledata/behat_dump

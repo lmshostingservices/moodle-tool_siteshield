@@ -100,6 +100,9 @@ class engine {
             'state' => self::datadir() . '/state',
             'skip' => 'logs',
             'days' => 30,
+            // Clean copies of Moodle and plugins decide what counts as official: keep them in Moodle's own
+            // cache, never in a shared temp folder another account on the server could fill first.
+            'cache' => self::datadir() . '/cache',
         ];
         if (!get_config('tool_siteshield', 'online')) {
             $opts['offline'] = true;
@@ -147,21 +150,53 @@ class engine {
         $opts = self::options();
         $snap = \tool_siteshield\engine\ms_snapshot($m, $opts);
         $file = \tool_siteshield\engine\ms_state_file($opts, $m);
-        file_put_contents($file, json_encode($snap));
-        @chmod($file, 0640);
+        $json = (string) json_encode($snap);
+        if (!\tool_siteshield\engine\ms_atomic_write($file, $json, 0640)) {
+            throw new \moodle_exception('baseline_notsaved', 'tool_siteshield', '', $file);
+        }
+        // The baseline file lives in moodledata, which the web server can change. Its hash and time are
+        // kept in the database too, so a deleted or edited baseline is noticed instead of silently replaced.
+        set_config('baselinehash', hash('sha256', $json), 'tool_siteshield');
+        set_config('baselinetime', $snap['time'], 'tool_siteshield');
         return ['code' => count($snap['code']), 'data' => count($snap['data']), 'admins' => count($snap['admins']),
             'plugins' => count($snap['plugins']), 'time' => $snap['time']];
     }
 
     /**
-     * When the baseline was saved, or 0.
+     * When the baseline was saved, or 0 when there is none (or it is not the one recorded).
      *
      * @return int
      */
     public static function baseline_time(): int {
+        return self::baseline_state() === 'ok' ? (int) get_config('tool_siteshield', 'baselinetime') : 0;
+    }
+
+    /**
+     * The baseline file of the in-site watch.
+     *
+     * @return string
+     */
+    public static function baseline_file(): string {
         self::load();
-        $file = \tool_siteshield\engine\ms_state_file(self::options(), self::moodle());
-        return is_file($file) ? (int) filemtime($file) : 0;
+        return \tool_siteshield\engine\ms_state_file(self::options(), self::moodle());
+    }
+
+    /**
+     * Whether the baseline on disk is the one Site Shield recorded.
+     *
+     * @return string none (never recorded), ok, missing (deleted) or changed (edited or replaced)
+     */
+    public static function baseline_state(): string {
+        self::load();
+        $hash = (string) get_config('tool_siteshield', 'baselinehash');
+        $file = self::baseline_file();
+        if ($hash === '') {
+            return 'none';
+        }
+        if (is_link($file) || !is_file($file)) {
+            return 'missing';
+        }
+        return hash_equals($hash, (string) hash_file('sha256', $file)) ? 'ok' : 'changed';
     }
 
     /**

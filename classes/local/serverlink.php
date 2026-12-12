@@ -19,9 +19,11 @@ namespace tool_siteshield\local;
 /**
  * Reads what the root-level engine publishes, and checks it can be trusted.
  *
- * The root engine signs every report with a key only root can read. Moodle checks the signature
- * against a pinned public key, refuses replayed or forged reports, and raises its own findings
- * when the engine goes quiet: no green status just because nothing new was reported.
+ * The root engine signs every report with a key only root can read, and publishes it in a root-owned
+ * folder (/var/lib/site-shield/reports/<site>). Moodle checks the signature against a key an
+ * administrator confirmed, checks the report is the right kind and made for this site, refuses replayed
+ * or forged reports, and raises its own findings when the engine goes quiet: no green status just
+ * because nothing new was reported.
  *
  * @package    tool_siteshield
  * @copyright  2026 LMS Hosting Services <https://lms-labs.com>
@@ -37,6 +39,34 @@ class serverlink {
     /** @var array|null cached result for this request */
     protected static $cache = null;
 
+    /** @var string|null folder the root engine publishes to, for tests */
+    public static $publishroot = null;
+
+    /**
+     * The id that binds a report to this site (same formula as the engine).
+     *
+     * @return string
+     */
+    public static function site_id(): string {
+        global $CFG;
+        engine::load();
+        $dr = realpath($CFG->dataroot) ?: $CFG->dataroot;
+        return \tool_siteshield\engine\ms_site_id(engine::moodle()->root, $dr);
+    }
+
+    /**
+     * Folder the server reports are read from. Root's own folder when it exists; moodledata/siteshield for
+     * engines that do not run as root (and older engines).
+     *
+     * @return string
+     */
+    public static function dir(): string {
+        engine::load();
+        $base = self::$publishroot ?? \tool_siteshield\engine\MS_PUBLISH_ROOT;
+        $rootdir = rtrim($base, '/') . '/' . self::site_id();
+        return @is_dir($rootdir) ? $rootdir : engine::datadir();
+    }
+
     /**
      * The verified server report, heartbeat and any trust problems.
      *
@@ -48,14 +78,17 @@ class serverlink {
             return self::$cache;
         }
         engine::load();
-        $out = ['report' => null, 'heartbeat' => null, 'issues' => [], 'fingerprint' => '', 'pinned' => 0];
-        $out['report'] = self::load('server-report.json', 'serverlast', $out['issues']);
-        $out['heartbeat'] = self::load('heartbeat.json', 'heartbeatlast', $out['issues']);
+        $out = ['report' => null, 'heartbeat' => null, 'issues' => [], 'fingerprint' => '', 'pinned' => 0, 'candidate' => '',
+            'dir' => self::dir()];
+        $out['report'] = self::load('server-report.json', 'check', 'serverlast', $out['issues']);
+        $out['heartbeat'] = self::load('heartbeat.json', 'heartbeat', 'heartbeatlast', $out['issues']);
         $key = (string) get_config('tool_siteshield', 'serverkey');
         if ($key !== '') {
-            $raw = base64_decode($key, true);
-            $out['fingerprint'] = $raw === false ? '' : \tool_siteshield\engine\ms_key_fingerprint($raw);
+            $out['fingerprint'] = self::fingerprint($key);
             $out['pinned'] = (int) get_config('tool_siteshield', 'serverkeypinned');
+        } else if (($seen = (string) get_config('tool_siteshield', 'serverkeyseen')) !== '') {
+            $out['candidate'] = self::fingerprint($seen);
+            $out['issues'][] = self::issue('high', 'serverlink_notpinned', $out['candidate']);
         }
         $now = time();
         // Once the root engine has been set up, silence is a finding, not a pass.
@@ -85,13 +118,14 @@ class serverlink {
     /**
      * Read and verify one published file.
      *
-     * @param string $name file name in the Site Shield data folder
+     * @param string $name file name in the publish folder
+     * @param string $kind the kind the signed payload must declare
      * @param string $lastkey config name holding the newest time seen, to refuse replays
      * @param array $issues problems found, added to
      * @return array|null the verified payload
      */
-    protected static function load(string $name, string $lastkey, array &$issues): ?array {
-        $file = engine::datadir() . '/' . $name;
+    protected static function load(string $name, string $kind, string $lastkey, array &$issues): ?array {
+        $file = self::dir() . '/' . $name;
         if (is_link($file) || !is_file($file) || !is_readable($file) || filesize($file) > 8 * 1024 * 1024) {
             return null;
         }
@@ -121,6 +155,28 @@ class serverlink {
             $issues[] = self::issue('critical', 'serverlink_badsig', $name);
             return null;
         }
+        // The signature proves root wrote it; these prove it is the right report for this site. A heartbeat is
+        // signed with the same key, so without them it could be copied over the daily scan.
+        if (!isset($payload['site'], $payload['kind'])) {
+            $issues[] = self::issue('high', 'serverlink_oldengine', $name);
+            return null;
+        }
+        if (!hash_equals(self::site_id(), (string) $payload['site'])) {
+            $issues[] = self::issue('critical', 'serverlink_wrongsite', $name);
+            return null;
+        }
+        if ($payload['kind'] !== $kind) {
+            $issues[] = self::issue('critical', 'serverlink_wrongkind', $name);
+            return null;
+        }
+        if ($pinned === '') {
+            // Not trusted until an administrator compares the fingerprint with "site-shield key" on the server
+            // and confirms it here. Trusting the first key seen would let whoever writes first choose it.
+            if ((string) get_config('tool_siteshield', 'serverkeyseen') !== $check['key']) {
+                set_config('serverkeyseen', $check['key'], 'tool_siteshield');
+            }
+            return null;
+        }
         $time = (int) $payload['meta']['time'];
         if ($time > time() + 300) {
             $issues[] = self::issue('critical', 'serverlink_replay', $name);
@@ -131,12 +187,6 @@ class serverlink {
             // An older, genuinely signed report put back in place of a newer one.
             $issues[] = self::issue('critical', 'serverlink_replay', $name);
             return null;
-        }
-        if ($pinned === '') {
-            // First signed report: trust this key from now on, and show its fingerprint so an
-            // administrator can compare it with "site-shield key" on the server.
-            set_config('serverkey', $check['key'], 'tool_siteshield');
-            set_config('serverkeypinned', time(), 'tool_siteshield');
         }
         if ($time > $last) {
             set_config($lastkey, $time, 'tool_siteshield');
@@ -165,12 +215,43 @@ class serverlink {
     }
 
     /**
+     * Readable fingerprint of a base64 public key.
+     *
+     * @param string $key
+     * @return string
+     */
+    public static function fingerprint(string $key): string {
+        engine::load();
+        $raw = base64_decode($key, true);
+        return $raw === false ? '' : \tool_siteshield\engine\ms_key_fingerprint($raw);
+    }
+
+    /**
+     * Trust the key that signed the reports waiting on the server, once an administrator has compared its
+     * fingerprint with the output of "site-shield key".
+     *
+     * @param string $fingerprint the fingerprint the administrator confirmed
+     * @return bool false when it no longer matches the key waiting
+     */
+    public static function pin(string $fingerprint): bool {
+        $seen = (string) get_config('tool_siteshield', 'serverkeyseen');
+        if ($seen === '' || !hash_equals(self::fingerprint($seen), $fingerprint)) {
+            return false;
+        }
+        set_config('serverkey', $seen, 'tool_siteshield');
+        set_config('serverkeypinned', time(), 'tool_siteshield');
+        unset_config('serverkeyseen', 'tool_siteshield');
+        self::$cache = null;
+        return true;
+    }
+
+    /**
      * Forget the pinned key, for example after moving the engine to a new server.
      *
      * @return void
      */
     public static function unpin(): void {
-        foreach (['serverkey', 'serverkeypinned', 'serverlast', 'heartbeatlast'] as $name) {
+        foreach (['serverkey', 'serverkeypinned', 'serverkeyseen', 'serverlast', 'heartbeatlast'] as $name) {
             unset_config($name, 'tool_siteshield');
         }
         self::$cache = null;

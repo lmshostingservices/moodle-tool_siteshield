@@ -56,13 +56,16 @@ class scan_task extends \core\task\scheduled_task {
         $report = engine::scan();
         store::save('scan', $report);
         $sent = notifier::process($report, 'scan');
-        // First clean scan on a site: record a baseline so the 15-minute watch has something to compare
-        // with. Never record one while there are critical findings: they would become "normal".
-        if (!engine::baseline_time()) {
+        // The very first clean scan on a site records a baseline, so the 15-minute watch has something to
+        // compare with. Only once: after that a baseline is only ever recorded from the command line, so
+        // deleting the file cannot get a new one, with an attacker's files in it, recorded overnight.
+        // Never record one while there are critical findings: they would become "normal".
+        if (engine::baseline_state() === 'none' && !get_config('tool_siteshield', 'baselineauto')) {
             if ($report['counts']['critical'] > 0) {
                 mtrace('Site Shield: not recording a baseline while critical findings are open.');
             } else {
                 engine::baseline();
+                set_config('baselineauto', time(), 'tool_siteshield');
             }
         }
         $c = $report['counts'];

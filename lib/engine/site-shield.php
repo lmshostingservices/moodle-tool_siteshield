@@ -26,9 +26,12 @@
  *     CVE-2026-26045, TeX filter / ImageMagick CVE-2026-26046, executable path settings).
  *   - Out-of-date Moodle (Google Drive repository RCE CVE-2026-7275, SQLi in auth_db etc).
  *
- * It never loads or runs your Moodle code (a backdoored site cannot hide from it):
- * config.php and version.php are read with PHP's tokenizer, the database is queried
- * read-only with PDO, and files are compared with a clean copy of the same release.
+ * It never loads or runs your Moodle code: config.php and version.php are read with PHP's
+ * tokenizer, the database is queried read-only with PDO, and files are compared with a clean
+ * copy of the same release. When it runs as root, the paths it acts on (moodledata, where it
+ * publishes) come from a root-owned site file written by "enroll", never from config.php, which
+ * the web server may be able to change. Anything in config.php that the tokenizer cannot read
+ * with certainty is reported, not trusted.
  *
  * Usage: php site-shield.php <command> [options]     (run "help" for details)
  *
@@ -38,6 +41,11 @@
  */
 
 namespace tool_siteshield\engine;
+
+// The engine is one self-contained script that root runs outside Moodle, so it has no MOODLE_INTERNAL
+// check and keeps its few classes in this file: root verifies and runs a single file.
+// phpcs:disable moodle.Files.MoodleInternal.MoodleInternalGlobalState
+// phpcs:disable PSR1.Classes.ClassDeclaration.MultipleClasses
 
 if (PHP_SAPI !== 'cli' && !defined('SITESHIELD_LIBRARY')) {
     // Never allow this file to run through a web server.
@@ -52,25 +60,34 @@ if (!defined('SITESHIELD_LIBRARY')) {
 }
 @set_time_limit(0);
 
-const MS_VERSION = '1.0.2';
+/**
+ * Engine release.
+ */
+const MS_VERSION = '1.0.3';
+/**
+ * Date the signatures and release data were last updated.
+ */
 const MS_DATA_DATE = '2026-12-12';
 
-// ---------------------------------------------------------------------------
 // Threat data. Updated with each Site Shield release; "update-intel" refreshes
 // the Moodle part online where possible.
-// ---------------------------------------------------------------------------
 
-/** Minimum PHP releases that fix the whole PHP2Shell family (19 Nov 2026 releases). */
+/**
+ * Minimum PHP releases that fix the whole PHP2Shell family (19 Nov 2026 releases).
+ */
 const MS_PHP_SAFE = [
     '8.2' => '8.2.36',
     '8.3' => '8.3.37',
     '8.4' => '8.4.28',
     '8.5' => '8.5.13',
+    '8.6' => '8.6.0',
 ];
 
-/** Latest known Moodle security releases per branch, and whether the branch still gets security fixes. */
+/**
+ * Latest known Moodle security releases per branch, and whether the branch still gets security fixes.
+ */
 const MS_MOODLE_BRANCHES = [
-    // branch => [latest security release known, security-supported?, label]
+    // Branch => [latest security release known, security-supported?, label].
     '503' => ['5.3.1', true, '5.3'],
     '502' => ['5.2.5', true, '5.2'],
     '501' => ['5.1.9', true, '5.1'],
@@ -82,9 +99,12 @@ const MS_MOODLE_BRANCHES = [
     '401' => ['4.1.22', false, '4.1 LTS'],
 ];
 
-/** Directories (relative to the web root) seen on compromised Moodle sites. */
+/**
+ * Directories (relative to the web root) seen on compromised Moodle sites.
+ */
 const MS_IOC_DIRS = [
-    'local/moodle_webshell' => 'Public "Moodle webshell" plugin used by attackers; Imperva saw mass scanning for local/moodle_webshell/webshell.php',
+    'local/moodle_webshell' => 'Public "Moodle webshell" plugin used by attackers; Imperva saw mass scanning for '
+        . 'local/moodle_webshell/webshell.php',
     'mod/lanciau'           => 'Rogue activity module found on a hacked Moodle 5.0 site that redirected to gambling pages',
     'theme/lanciau'         => 'Rogue theme found on a hacked Moodle 5.0 site that redirected to gambling pages',
     'lib/mlbackend/lmswithaipython' => 'Non-standard directory found on a hacked Moodle 5.0 site',
@@ -95,12 +115,17 @@ const MS_IOC_DIRS = [
     'blocks/rce'            => 'Public proof-of-concept RCE block plugin name',
 ];
 
-/** Plugins seen alongside compromises that may also be legitimate. Flag for review, not as proof. */
+/**
+ * Plugins seen alongside compromises that may also be legitimate. Flag for review, not as proof.
+ */
 const MS_REVIEW_DIRS = [
-    'payment/gateway/duitku' => 'Found on a hacked site together with rogue plugins. It may be a real payment gateway, so confirm you installed it on purpose.',
+    'payment/gateway/duitku' => 'Found on a hacked site together with rogue plugins. It may be a real payment gateway, so confirm '
+        . 'you installed it on purpose.',
 ];
 
-/** Host files and paths from PHP2Shell, Global Socket and gambling-spam campaigns. */
+/**
+ * Host files and paths from PHP2Shell, Global Socket and gambling-spam campaigns.
+ */
 const MS_IOC_FILES = [
     '/tmp/nfs' => 'PHP2Shell post-exploitation tool drop',
     '/tmp/.s2' => 'PHP2Shell post-exploitation tool drop',
@@ -113,7 +138,9 @@ const MS_IOC_FILES = [
     '/tmp/.p_sock' => 'PHP2Shell follow-on implant socket',
 ];
 
-/** IPs reported as confirmed successful PHP2Shell exploitation / operator infrastructure. */
+/**
+ * IPs reported as confirmed successful PHP2Shell exploitation / operator infrastructure.
+ */
 const MS_IOC_IPS = [
     '162.35.99.94', '15.204.59.70', '2.59.133.151', '23.234.81.67', '185.65.134.250',
     '206.245.153.56', '92.118.112.100',
@@ -121,69 +148,122 @@ const MS_IOC_IPS = [
 
 /** Domains used by campaigns hitting PHP / Moodle sites. */
 // Stored encoded so the engine's own source never matches its signatures (or antivirus rules).
+/**
+ * Campaign domains, stored encoded so the engine never matches its own signatures.
+ */
 const MS_IOC_DOMAINS_B64 = 'WyJwa3RvdG8uY2MiLCJnb2RvZnRodW5kZXIuc3QiLCJnc29ja2V0LmlvIiwiZ3MudGhjLm9yZyJd';
 
-// ---------------------------------------------------------------------------
 // Signatures for code scanning. Each: [id, severity, regex, description].
 // Critical/high ones are written to give no hits on clean Moodle 4.5 - 5.3 code.
-// ---------------------------------------------------------------------------
-/** Decode a signature stored in base64 (see MS_IOC_DOMAINS_B64). */
+
+/**
+ * Decode a signature stored in base64 (see MS_IOC_DOMAINS_B64).
+ *
+ * @param string $s
+ * @return string
+ */
 function ms_b64(string $s): string {
     return (string) base64_decode($s, true);
 }
 
-/** Domains used by the campaigns Site Shield looks for. */
+/**
+ * Domains used by the campaigns Site Shield looks for.
+ *
+ * @return array
+ */
 function ms_ioc_domains(): array {
     return json_decode(ms_b64(MS_IOC_DOMAINS_B64), true) ?: [];
 }
 
+/**
+ * Signatures for web shells and backdoors, grouped by severity.
+ *
+ * @return array
+ */
 function ms_signatures(): array {
     $input = '\$_(?:GET|POST|REQUEST|COOKIE|SERVER\s*\[\s*[\'"]HTTP_|FILES)';
     return [
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
         ['eval-decode', 'critical', '/\b(?:eval|assert)\s*\(\s*(?:@\s*)?(?:base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13|hex2bin|rawurldecode|convert_uudecode|strrev)\s*\(/i',
             'Runs hidden (encoded) code: the classic webshell loader'],
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
         ['exec-input', 'critical', '/\b(?:eval|assert|system|exec|passthru|shell_exec|popen|proc_open|pcntl_exec)\s*\(\s*(?:@\s*)?(?:stripslashes\s*\(\s*|trim\s*\(\s*|urldecode\s*\(\s*|base64_decode\s*\(\s*)?' . $input . '/i',
             'Runs a command or code taken straight from the web request'],
         ['call-input', 'critical', '/' . $input . '\s*\[[^\]]{1,40}\]\s*\(/i',
             'Calls a function whose name comes from the web request'],
-        ['backtick-input', 'critical', '/`[^`\n]{0,40}' . $input . '/i',
+        ['backtick-input', 'critical', '/\x60[^\x60\n]{0,40}' . $input . '/i',
             'Runs a shell command (backticks) built from the web request'],
         ['preg-e', 'high', '/preg_replace\s*\(\s*([\'"])(.).{0,200}?\2[imsxuADSUX]*e[imsxuADSUX]*\1\s*,/',
             'preg_replace with the /e flag executes code'],
         ['create-function', 'high', '/\bcreate_function\s*\(\s*[\'"][^\'"]*[\'"]\s*,\s*(?:base64_decode|' . $input . ')/i',
             'create_function with encoded or request-supplied code'],
-        ['shell-names', 'critical', ms_b64('Lyg/OlxiRmlsZXNNYW5cYnxcYmIzNzRrXGJ8Yzk5c2hlbGx8cjU3c2hlbGx8SW5kb1hwbG9pdHxBbGZhLT9TaGVsbHxcYldTTyBbMC05XVwuWzAtOV18V2ViU2hlbGxPcmJ8R0lGODlhOz9ccyo8XD9waHB8VGlueSBGaWxlIE1hbmFnZXIgYnkpLw=='),
+        ['shell-names', 'critical', ms_b64(
+            // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+            'Lyg/OlxiRmlsZXNNYW5cYnxcYmIzNzRrXGJ8Yzk5c2hlbGx8cjU3c2hlbGx8SW5kb1hwbG9pdHxBbGZhLT9TaGVsbHxcYldTTyBbMC05XVwuWzAtOV18V2ViU2hlbGxPcmJ8R0lGODlhOz9ccyo8XD9waHB8VGlueSBGaWxlIE1hbmFnZXIgYnkpLw=='
+        ),
             'Text from a well-known webshell'],
-        ['gs-backdoor', 'critical', ms_b64('Lyg/OmdzLW5ldGNhdHxnc29ja2V0fEdTX0FSR1N8R1NPQ0tFVF9BUkdTfGRlZnVuY3RcLmRhdHxnc1wudGhjXC5vcmcpL2k='),
+        ['gs-backdoor', 'critical', ms_b64(
+            'Lyg/OmdzLW5ldGNhdHxnc29ja2V0fEdTX0FSR1N8R1NPQ0tFVF9BUkdTfGRlZnVuY3RcLmRhdHxnc1wudGhjXC5vcmcpL2k='
+        ),
             'Global Socket backdoor (used to keep access to hacked Moodle servers)'],
-        ['gambling-seo', 'critical', ms_b64('Lyg/OnNsb3RccypnYWNvcnxzaXR1c1xzKig/OnNsb3R8dG90b3xqdWRpKXxqdWRpXHMqb25saW5lfHRvZ2VsXHMqb25saW5lfHBrdG90b3xtYXh3aW58YmFuZGFyXHMqdG9nZWx8cnRwXHMqc2xvdHxzY2F0dGVyXHMqaGl0YW0pL2k='),
+        ['gambling-seo', 'critical', ms_b64(
+            // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+            'Lyg/OnNsb3RccypnYWNvcnxzaXR1c1xzKig/OnNsb3R8dG90b3xqdWRpKXxqdWRpXHMqb25saW5lfHRvZ2VsXHMqb25saW5lfHBrdG90b3xtYXh3aW58YmFuZGFyXHMqdG9nZWx8cnRwXHMqc2xvdHxzY2F0dGVyXHMqaGl0YW0pL2k='
+        ),
             'Gambling SEO spam text (seen on hacked Moodle sites)'],
-        ['bot-cloak', 'high', ms_b64('L0hUVFBfVVNFUl9BR0VOVC57MCwzMDB9KD86Z29vZ2xlYm90fGJpbmdib3R8Z29vZ2xlLWluc3BlY3Rpb250b29sfHlhbmRleCkuezAsNjAwfSg/OmhlYWRlclxzKlwoXHMqWyciXUxvY2F0aW9ufGZpbGVfZ2V0X2NvbnRlbnRzXHMqXChccypbJyJdaHR0cHM/OnxjdXJsX2V4ZWMpL2lz'),
+        ['bot-cloak', 'high', ms_b64(
+            // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+            'L0hUVFBfVVNFUl9BR0VOVC57MCwzMDB9KD86Z29vZ2xlYm90fGJpbmdib3R8Z29vZ2xlLWluc3BlY3Rpb250b29sfHlhbmRleCkuezAsNjAwfSg/OmhlYWRlclxzKlwoXHMqWyciXUxvY2F0aW9ufGZpbGVfZ2V0X2NvbnRlbnRzXHMqXChccypbJyJdaHR0cHM/OnxjdXJsX2V4ZWMpL2lz'
+        ),
             'Shows different content to search engines (SEO cloaking)'],
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
         ['upload-raw', 'high', '/move_uploaded_file\s*\(\s*\$_FILES\s*\[[^\]]+\]\s*\[\s*[\'"]tmp_name[\'"]\s*\]\s*,\s*(?:\$_(?:GET|POST|REQUEST)|[\'"][^\'"]*\.php)/i',
             'Saves an uploaded file to a path the requester controls'],
         ['write-input', 'high', '/\b(?:file_put_contents|fwrite|fputs)\s*\([^;]{0,120}' . $input . '/i',
             'Writes data from the web request into a file'],
         ['include-input', 'critical', '/(?:^|[;{}):]\s*)(?:@\s*)?(?:include|require)(?:_once)?\s*\(?\s*(?:@\s*)?' . $input . '/i',
             'Includes a file chosen by the web request'],
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
         ['remote-include', 'high', '/(?:^|[;{}):]\s*)(?:@\s*)?(?:include|require)(?:_once)?\s*\(?\s*[\'"](?:https?|ftp|data|php):\/\//im',
             'Includes code from a remote URL or stream'],
         ['obf-chars', 'medium', '/(?:\\\\x[0-9a-f]{2}){24,}|(?:chr\s*\(\s*\d+\s*\)\s*\.\s*){12,}/i',
             'Heavily character-encoded code (obfuscation)'],
         ['long-b64', 'medium', '/[\'"][A-Za-z0-9+\/]{2000,}={0,2}[\'"]/',
             'Very long base64 string inside PHP code'],
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
         ['hide-errors', 'low', '/error_reporting\s*\(\s*0\s*\).{0,200}set_time_limit\s*\(\s*0\s*\)|set_time_limit\s*\(\s*0\s*\).{0,200}error_reporting\s*\(\s*0\s*\)/is',
             'Silences errors and removes the time limit (common in webshells)'],
     ];
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
+// Small helpers.
 
-function ms_contains(string $h, string $n): bool { return $n === '' || strpos($h, $n) !== false; }
-function ms_starts(string $h, string $n): bool { return strncmp($h, $n, strlen($n)) === 0; }
+/**
+ * Whether a string contains another string.
+ *
+ * @param string $h
+ * @param string $n
+ * @return bool
+ */
+function ms_contains(string $h, string $n): bool {
+    return $n === '' || strpos($h, $n) !== false;
+}
+/**
+ * Whether a string starts with another string.
+ *
+ * @param string $h
+ * @param string $n
+ * @return bool
+ */
+function ms_starts(string $h, string $n): bool {
+    return strncmp($h, $n, strlen($n)) === 0;
+}
 
+/**
+ * Whether this PHP can run shell commands at all.
+ *
+ * @return bool
+ */
 function ms_can_exec(): bool {
     static $ok = null;
     if ($ok === null) {
@@ -199,7 +279,12 @@ function ms_can_exec(): bool {
     return $ok;
 }
 
-/** Run a shell command (only fixed strings and escaped arguments are ever passed in). */
+/**
+ * Run a shell command (only fixed strings and escaped arguments are ever passed in).
+ *
+ * @param string $cmd
+ * @return string
+ */
 function ms_cmd(string $cmd): string {
     if (!ms_can_exec()) {
         return '';
@@ -208,14 +293,31 @@ function ms_cmd(string $cmd): string {
     return is_string($out) ? $out : '';
 }
 
+/**
+ * Find a program on the PATH.
+ *
+ * @param string $bin
+ * @return string
+ */
 function ms_which(string $bin): string {
     return trim(ms_cmd('command -v ' . escapeshellarg($bin)));
 }
 
+/**
+ * Whether the engine is running as root.
+ *
+ * @return bool
+ */
 function ms_is_root(): bool {
     return function_exists('posix_geteuid') ? posix_geteuid() === 0 : trim(ms_cmd('id -u')) === '0';
 }
 
+/**
+ * Name of a user id, or the id itself when the name is unknown.
+ *
+ * @param int $uid
+ * @return string
+ */
 function ms_user_name(int $uid): string {
     if (function_exists('posix_getpwuid')) {
         $p = @posix_getpwuid($uid);
@@ -226,15 +328,31 @@ function ms_user_name(int $uid): string {
     return (string) $uid;
 }
 
+/**
+ * A path relative to a base folder, for display.
+ *
+ * @param string $path
+ * @param string $base
+ * @return string
+ */
 function ms_rel(string $path, string $base): string {
     $base = rtrim($base, '/') . '/';
     return ms_starts($path, $base) ? substr($path, strlen($base)) : $path;
 }
 
+/**
+ * A byte count in a readable unit.
+ *
+ * @param int $b
+ * @return string
+ */
 function ms_human_bytes(int $b): string {
     $u = ['B', 'KB', 'MB', 'GB'];
     $i = 0;
-    while ($b >= 1024 && $i < 3) { $b /= 1024; $i++; }
+    while ($b >= 1024 && $i < 3) {
+        $b /= 1024;
+        $i++;
+    }
     return round($b, 1) . ' ' . $u[$i];
 }
 
@@ -252,7 +370,14 @@ function ms_offline(?bool $set = null): bool {
     return $offline;
 }
 
-/** Fetch a URL over HTTPS. Returns null on failure. */
+/**
+ * Fetch a URL over HTTPS. Returns null on failure.
+ *
+ * @param string $url
+ * @param int $timeout
+ * @param string|null $saveto
+ * @return string|null
+ */
 function ms_http_get(string $url, int $timeout = 30, ?string $saveto = null): ?string {
     if (ms_offline()) {
         return null; // Online checks are off: never touch the network.
@@ -289,7 +414,13 @@ function ms_http_get(string $url, int $timeout = 30, ?string $saveto = null): ?s
         }
         return $saveto ? $saveto : (string) $res;
     }
-    $ctx = stream_context_create(['http' => ['timeout' => $timeout, 'user_agent' => 'site-shield/' . MS_VERSION]]);
+    if (!ms_starts($url, 'https://')) {
+        return null; // Without curl only plain HTTPS with certificate checks is used.
+    }
+    $ctx = stream_context_create([
+        'http' => ['timeout' => $timeout, 'user_agent' => 'site-shield/' . MS_VERSION, 'follow_location' => 0],
+        'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
+    ]);
     $res = @file_get_contents($url, false, $ctx);
     if ($res === false) {
         return null;
@@ -301,7 +432,14 @@ function ms_http_get(string $url, int $timeout = 30, ?string $saveto = null): ?s
     return $res;
 }
 
-/** Recursively list files under $dir. Skips listed directory names. Yields absolute paths. */
+/**
+ * Recursively list files under $dir. Skips listed directory names. Yields absolute paths.
+ *
+ * @param string $dir
+ * @param array $skipdirs
+ * @param bool $followlinks
+ * @return \Generator
+ */
 function ms_walk(string $dir, array $skipdirs = [], bool $followlinks = false): \Generator {
     $stack = [$dir];
     while ($stack) {
@@ -331,10 +469,16 @@ function ms_walk(string $dir, array $skipdirs = [], bool $followlinks = false): 
     }
 }
 
-/** Read the start of a file safely. */
+/**
+ * Read the start of a file safely.
+ *
+ * @param string $file
+ * @param int $bytes
+ * @return string
+ */
 function ms_head(string $file, int $bytes = 4096): string {
-    if (!is_file($file)) {
-        return ''; // Folders, sockets and broken links have no content to read.
+    if (is_link($file) || !is_file($file)) {
+        return ''; // Links, folders, sockets and devices are never opened.
     }
     $h = @fopen($file, 'rb');
     if (!$h) {
@@ -345,25 +489,83 @@ function ms_head(string $file, int $bytes = 4096): string {
     return $s;
 }
 
+/**
+ * Read a regular file, never through a link (root must not be tricked into reading files it is pointed at).
+ *
+ * @param string $file
+ * @param int $max most bytes to read
+ * @return string
+ */
+function ms_read(string $file, int $max = 8388608): string {
+    if (is_link($file) || !is_file($file)) {
+        return '';
+    }
+    return (string) @file_get_contents($file, false, null, 0, $max);
+}
+
+/**
+ * Fingerprint of a file for the baseline. A link is recorded by where it points, without following it.
+ *
+ * @param string $file
+ * @return string
+ */
+function ms_fingerprint(string $file): string {
+    if (is_link($file)) {
+        return 'link:' . sha1((string) @readlink($file));
+    }
+    return is_file($file) ? (string) @sha1_file($file) : '';
+}
+
+/**
+ * Whether a file name is one a web server may run as PHP.
+ *
+ * @param string $path
+ * @return bool
+ */
 function ms_is_php_like(string $path): bool {
     $b = strtolower(basename($path));
     return (bool) preg_match('/\.(php\d?|phtml|pht|phar|phps|inc|module|shtml)$/', $b)
         || $b === '.htaccess' || $b === '.user.ini' || $b === 'php.ini';
 }
 
-// ---------------------------------------------------------------------------
-// Findings
-// ---------------------------------------------------------------------------
+// Findings.
 
+/**
+ * Findings from one run, with the counts, score and verdict built from them.
+ *
+ * @package    tool_siteshield
+ */
 final class MS_Report {
     /** @var array<int,array> */
     public $findings = [];
+    /** @var array Facts about the run: site, versions, times, accounts. */
     public $meta = [];
+    /** @var string[] Notes for the report footer. */
     public $notes = [];
 
+    /**
+     * Severity order, most severe first.
+     */
     const ORDER = ['critical' => 0, 'high' => 1, 'medium' => 2, 'low' => 3, 'info' => 4, 'pass' => 5];
 
-    public function add(string $severity, string $area, string $title, string $detail = '', string $fix = '', array $evidence = []): void {
+    /**
+     * Add a finding.
+     *
+     * @param string $severity
+     * @param string $area
+     * @param string $title
+     * @param string $detail
+     * @param string $fix
+     * @param array $evidence
+     */
+    public function add(
+        string $severity,
+        string $area,
+        string $title,
+        string $detail = '',
+        string $fix = '',
+        array $evidence = []
+    ): void {
         // Reports leave the server (dashboard, e-mail, webhook): never let a secret ride along.
         $detail = ms_redact($detail);
         array_walk_recursive($evidence, function (&$v) {
@@ -371,17 +573,50 @@ final class MS_Report {
                 $v = ms_redact($v);
             }
         });
-        $this->findings[] = compact('severity', 'area', 'title', 'detail', 'fix', 'evidence');
+        // A stable id: the same problem keeps its id when only a count in the title changes, and gets a.
+        // New one when the evidence changes, so alerts neither repeat nor go quiet on new evidence.
+        $ev = $evidence;
+        sort($ev);
+        $id = substr(sha1($severity . '|' . $area . '|' . preg_replace('/\d+/', '#', $title) . '|' . json_encode($ev)), 0, 16);
+        $this->findings[] = compact('id', 'severity', 'area', 'title', 'detail', 'fix', 'evidence');
         if (!MS_CLI::$quiet && MS_CLI::$format === 'text' && $severity !== 'pass') {
             fwrite(STDERR, '  ' . MS_CLI::badge($severity) . ' ' . $title . "\n");
         }
     }
+    /**
+     * Remember an account a finding names, so the plugin can export or erase it on request (privacy).
+     *
+     * @param int $id user id
+     * @param string $username
+     * @param string $ip last IP address shown, if any
+     * @return void
+     */
+    public function user(int $id, string $username, string $ip = ''): void {
+        $this->meta['userrefs'][$id] = ['id' => $id, 'username' => $username, 'ip' => $ip];
+    }
+    /**
+     * Record a check that passed.
+     *
+     * @param string $area
+     * @param string $title
+     * @param string $detail
+     */
     public function pass(string $area, string $title, string $detail = ''): void {
         $this->add('pass', $area, $title, $detail);
     }
+    /**
+     * Record a note for the report footer.
+     *
+     * @param string $msg
+     */
     public function note(string $msg): void {
         $this->notes[] = $msg;
     }
+    /**
+     * Number of findings per severity.
+     *
+     * @return array
+     */
     public function counts(): array {
         $c = array_fill_keys(array_keys(self::ORDER), 0);
         foreach ($this->findings as $f) {
@@ -389,6 +624,11 @@ final class MS_Report {
         }
         return $c;
     }
+    /**
+     * Findings ordered from the most to the least severe.
+     *
+     * @return array
+     */
     public function sorted(): array {
         $f = $this->findings;
         usort($f, function ($a, $b) {
@@ -396,7 +636,11 @@ final class MS_Report {
         });
         return $f;
     }
-    /** 0-100 score; anything critical caps the score. */
+    /**
+     * 0-100 score; anything critical caps the score.
+     *
+     * @return int
+     */
     public function score(): int {
         $c = $this->counts();
         $s = 100 - $c['critical'] * 30 - $c['high'] * 10 - $c['medium'] * 4 - $c['low'] * 1;
@@ -405,6 +649,11 @@ final class MS_Report {
         }
         return max(0, min(100, $s));
     }
+    /**
+     * One-word verdict for the whole run.
+     *
+     * @return string
+     */
     public function verdict(): string {
         $c = $this->counts();
         if ($c['critical'] > 0) {
@@ -420,15 +669,27 @@ final class MS_Report {
     }
 }
 
-// ---------------------------------------------------------------------------
-// CLI and output
-// ---------------------------------------------------------------------------
+// CLI and output.
 
+/**
+ * Terminal output helpers.
+ *
+ * @package    tool_siteshield
+ */
 final class MS_CLI {
+    /** @var string Output format: text, json or html. */
     public static $format = 'text';
+    /** @var bool Whether to print progress lines. */
     public static $quiet = false;
+    /** @var bool Whether to use terminal colours. */
     public static $color = true;
 
+    /**
+     * A coloured severity label.
+     *
+     * @param string $sev
+     * @return string
+     */
     public static function badge(string $sev): string {
         $map = [
             'critical' => ["\033[1;97;41m", 'CRITICAL'],
@@ -441,11 +702,21 @@ final class MS_CLI {
         [$c, $t] = $map[$sev];
         return self::$color ? $c . $t . "\033[0m" : $t;
     }
+    /**
+     * Print a section heading.
+     *
+     * @param string $title
+     */
     public static function section(string $title): void {
         if (!self::$quiet && self::$format === 'text') {
             fwrite(STDERR, "\n" . (self::$color ? "\033[1m" : '') . '▸ ' . $title . (self::$color ? "\033[0m" : '') . "\n");
         }
     }
+    /**
+     * Print a line unless output is quiet.
+     *
+     * @param string $msg
+     */
     public static function say(string $msg): void {
         if (!self::$quiet) {
             fwrite(STDERR, $msg . "\n");
@@ -453,6 +724,12 @@ final class MS_CLI {
     }
 }
 
+/**
+ * Parse command line arguments into a command and options.
+ *
+ * @param array $argv
+ * @return array
+ */
 function ms_parse_args(array $argv): array {
     $cmd = null;
     $opts = [];
@@ -467,21 +744,45 @@ function ms_parse_args(array $argv): array {
     return [$cmd ?: 'help', $opts];
 }
 
-// ---------------------------------------------------------------------------
-// Reading Moodle without running it
-// ---------------------------------------------------------------------------
+// Reading Moodle without running it.
 
+/**
+ * A Moodle code folder, read without running any of its code.
+ *
+ * @package    tool_siteshield
+ */
 final class MS_Moodle {
-    public $root;      // directory with config.php
-    public $webroot;   // directory served by the web server (root, or root/public on 5.1+)
-    public $cfg = [];  // literal $CFG values from config.php
+    /** @var string Folder with config.php. */
+    public $root;
+    /** @var string Folder the web server serves (root, or root/public on 5.1 and later). */
+    public $webroot;
+    /** @var array Literal $CFG values from config.php. */
+    public $cfg = [];
+    /** @var array Values from version.php. */
     public $version = [];
+    /** @var string Moodle branch, such as 4.5. */
     public $branch = '';
+    /** @var string Moodle release string. */
     public $release = '';
-    public $pluginTypes = [];   // type => absolute dir
-    public $standard = [];      // type => [names]
-    public $configText = '';
+    /** @var array Plugin type => absolute folder. */
+    public $plugintypes = [];
+    /** @var array Plugin type => names of the standard plugins. */
+    public $standard = [];
+    /** @var string Text of config.php. */
+    public $configtext = '';
+    /** @var array how config.php sets each $CFG key: prop => ['count' => n, 'nested' => bool, 'literal' => bool] */
+    public $cfgshape = [];
+    /** @var string[] code in config.php that can change $CFG in ways a tokenizer cannot follow */
+    public $cfgdynamic = [];
+    /** @var array|null the root-owned site file written by "enroll", when one matches this site */
+    public $enrolled = null;
 
+    /**
+     * Find the Moodle code folder from a given path or the current folder.
+     *
+     * @param string|null $given
+     * @return string|null
+     */
     public static function locate(?string $given): ?string {
         $cands = [];
         if ($given) {
@@ -509,28 +810,207 @@ final class MS_Moodle {
         return null;
     }
 
+    /**
+     * Read config.php, version.php and the plugin types of a Moodle site.
+     *
+     * @param string $root
+     */
     public function __construct(string $root) {
         $this->root = realpath($root) ?: $root;
         $this->webroot = is_file($this->root . '/public/version.php') ? $this->root . '/public' : $this->root;
-        $this->configText = (string) @file_get_contents($this->root . '/config.php');
-        $this->cfg = self::parse_assignments($this->configText, 'CFG');
-        $vtext = (string) @file_get_contents($this->webroot . '/version.php');
+        // Root never follows a config.php link: it could point at a file only root may read.
+        $cfgfile = $this->root . '/config.php';
+        $this->configtext = ms_is_root() ? ms_read($cfgfile, 1048576) : (string) @file_get_contents(
+            $cfgfile,
+            false,
+            null,
+            0,
+            1048576
+        );
+        $this->cfg = self::parse_assignments($this->configtext, 'CFG');
+        [$this->cfgshape, $this->cfgdynamic] = self::config_shape($this->configtext);
+        $vtext = ms_read($this->webroot . '/version.php', 1048576);
         $this->version = self::parse_vars($vtext);
         $this->branch = (string) ($this->version['branch'] ?? '');
         $this->release = (string) ($this->version['release'] ?? '');
         $this->load_plugin_types();
     }
 
-    /** Short version like 4.5.17 or 4.5.17+ */
+    /**
+     * Short version like 4.5.17 or 4.5.17+
+     *
+     * @return string
+     */
     public function short_release(): string {
         return preg_match('/^(\d+\.\d+(?:\.\d+)?\+?)/', $this->release, $m) ? $m[1] : $this->release;
     }
 
+    /**
+     * The moodledata folder. When root has enrolled this site, the enrolled path wins over config.php.
+     *
+     * @return string
+     */
     public function dataroot(): string {
+        if ($this->enrolled !== null) {
+            return rtrim((string) $this->enrolled['dataroot'], '/');
+        }
         return rtrim((string) ($this->cfg['dataroot'] ?? ''), '/');
     }
 
-    /** Extract literal "$<var>->prop = value;" assignments using the tokenizer. */
+    /**
+     * Keys whose value decides where root looks and writes, and which database it reads.
+     */
+    const SECURITY_KEYS = [
+        'dataroot',
+        'dirroot',
+        'wwwroot',
+        'dbtype',
+        'dbhost',
+        'dbname',
+        'dbuser',
+        'prefix',
+        'dboptions',
+        'admin',
+    ];
+
+    /**
+     * How config.php assigns $CFG keys, and any code that makes a static reading unreliable.
+     *
+     * Moodle runs config.php for real; Site Shield only reads it. A key assigned twice, inside an if block
+     * or function, or from an expression can have a different value at run time than the one read here.
+     *
+     * @param string $code config.php source
+     * @return array [shape, dynamic]
+     */
+    public static function config_shape(string $code): array {
+        $shape = [];
+        $dynamic = [];
+        if ($code === '') {
+            return [$shape, $dynamic];
+        }
+        $t = token_get_all($code);
+        $n = count($t);
+        $depth = 0;
+        $dead = false;
+        $prev = T_OPEN_TAG; // Last significant token, to tell a statement start from the middle of an expression.
+        for ($i = 0; $i < $n; $i++) {
+            $tok = $t[$i];
+            $id = is_array($tok) ? $tok[0] : $tok;
+            if (in_array($id, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            $start = in_array($prev, [';', '{', '}', T_OPEN_TAG, T_CLOSE_TAG, T_INLINE_HTML], true);
+            $prev = $id;
+            if ($tok === '{' || in_array($id, [T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES], true)) {
+                $depth++;
+                continue;
+            }
+            if ($tok === '}') {
+                $depth = max(0, $depth - 1);
+                continue;
+            }
+            if ($tok === '$') {
+                $dynamic['variable-variable'] = 'variable variables ($$name)';
+                continue;
+            }
+            if (!is_array($tok)) {
+                continue;
+            }
+            if (in_array($id, [T_ENDIF, T_ENDWHILE, T_ENDFOR, T_ENDFOREACH, T_ENDSWITCH, T_ENDDECLARE], true)) {
+                $dynamic['alt-syntax'] = 'if: ... endif; style blocks';
+            }
+            if ($id === T_GOTO) {
+                $dynamic['goto'] = 'goto';
+            }
+            if (in_array($id, [T_RETURN, T_EXIT, T_HALT_COMPILER], true) && $depth === 0) {
+                $dead = true; // Anything after this line never runs.
+            }
+            if ($id === T_EVAL) {
+                $dynamic['eval'] = 'eval()';
+            }
+            if ($id === T_STRING && in_array(strtolower($tok[1]), ['extract', 'parse_str', 'putenv', 'ini_set'], true)) {
+                $dynamic[strtolower($tok[1])] = strtolower($tok[1]) . '()';
+            }
+            if (in_array($id, [T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE], true)) {
+                $end = self::end_of_stmt($t, $i);
+                $text = '';
+                for ($k = $i; $k <= $end && $k < $n; $k++) {
+                    $text .= is_array($t[$k]) ? $t[$k][1] : $t[$k];
+                }
+                if (!preg_match('#lib/setup\.php#', $text)) {
+                    $dynamic['include'] = 'it loads another file';
+                }
+            }
+            if ($id !== T_VARIABLE || $tok[1] !== '$CFG') {
+                continue;
+            }
+            $j = self::skip_ws($t, $i + 1);
+            if (($t[$j] ?? null) === '=') {
+                // Moodle's own config.php starts with $CFG = new stdClass(); anything else replaces it.
+                $k = self::skip_ws($t, $j + 1);
+                $k2 = self::skip_ws($t, $k + 1);
+                $cls = is_array($t[$k2] ?? null) ? ltrim($t[$k2][1], '\\') : '';
+                if (!(is_array($t[$k] ?? null) && $t[$k][0] === T_NEW && strtolower($cls) === 'stdclass')) {
+                    $dynamic['cfg-replaced'] = '$CFG is replaced as a whole';
+                }
+                continue;
+            }
+            if (!is_array($t[$j] ?? null) || $t[$j][0] !== T_OBJECT_OPERATOR) {
+                continue;
+            }
+            $j = self::skip_ws($t, $j + 1);
+            if (!is_array($t[$j] ?? null) || $t[$j][0] !== T_STRING) {
+                $dynamic['cfg-dynamic-key'] = '$CFG keys chosen at run time ($CFG->$name or $CFG->{...})';
+                continue;
+            }
+            $prop = $t[$j][1];
+            $j = self::skip_ws($t, $j + 1);
+            $op = $t[$j] ?? null;
+            $compound = is_array($op) && in_array($op[0], [T_CONCAT_EQUAL, T_COALESCE_EQUAL, T_PLUS_EQUAL], true);
+            if ($op !== '=' && !$compound) {
+                continue;
+            }
+            [$val] = self::parse_value($t, self::skip_ws($t, $j + 1));
+            $sh = $shape[$prop] ?? ['count' => 0, 'nested' => false, 'literal' => true];
+            $sh['count']++;
+            // Only a plain statement at the top level of the file is certain to run, once, in order.
+            $sh['nested'] = $sh['nested'] || $depth > 0 || !$start || $dead;
+            $sh['literal'] = $sh['literal'] && $val !== self::class && !$compound;
+            $shape[$prop] = $sh;
+        }
+        return [$shape, array_values($dynamic)];
+    }
+
+    /**
+     * Security-relevant $CFG keys that config.php sets in a way a static reading cannot be sure of.
+     *
+     * @return array key => reason
+     */
+    public function uncertain_keys(): array {
+        $out = [];
+        foreach (self::SECURITY_KEYS as $k) {
+            $s = $this->cfgshape[$k] ?? null;
+            if ($s === null) {
+                continue;
+            }
+            if ($s['count'] > 1) {
+                $out[$k] = 'set ' . $s['count'] . ' times';
+            } else if ($s['nested']) {
+                $out[$k] = 'set inside an if block, loop or function';
+            } else if (!$s['literal']) {
+                $out[$k] = 'set from an expression, not a plain value';
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Extract literal "$<var>->prop = value;" assignments using the tokenizer.
+     *
+     * @param string $code
+     * @param string $var
+     * @return array
+     */
     public static function parse_assignments(string $code, string $var): array {
         $out = [];
         if ($code === '') {
@@ -559,14 +1039,19 @@ final class MS_Moodle {
             if ($val !== self::class) {
                 $out[$prop] = $val;
             } else if (!array_key_exists($prop, $out)) {
-                $out[$prop] = null; // set, but not to a plain literal
+                $out[$prop] = null; // Set, but not to a plain literal.
             }
             $i = $end;
         }
         return $out;
     }
 
-    /** Extract "$name = literal;" top-level variables (version.php). */
+    /**
+     * Extract "$name = literal;" top-level variables (version.php).
+     *
+     * @param string $code
+     * @return array
+     */
     public static function parse_vars(string $code): array {
         $out = [];
         $t = token_get_all($code);
@@ -588,6 +1073,13 @@ final class MS_Moodle {
         return $out;
     }
 
+    /**
+     * Index of the next token that is not whitespace or a comment.
+     *
+     * @param array $t
+     * @param int $i
+     * @return int
+     */
     private static function skip_ws(array $t, int $i): int {
         $n = count($t);
         while ($i < $n && is_array($t[$i]) && in_array($t[$i][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
@@ -596,7 +1088,13 @@ final class MS_Moodle {
         return $i;
     }
 
-    /** Returns [value, lastIndex]; value === self::class when not a literal. */
+    /**
+     * Returns [value, lastIndex]; value === self::class when not a literal.
+     *
+     * @param array $t
+     * @param int $i
+     * @return array
+     */
     private static function parse_value(array $t, int $i): array {
         $n = count($t);
         if ($i >= $n) {
@@ -648,6 +1146,14 @@ final class MS_Moodle {
         return [self::class, self::end_of_stmt($t, $i)];
     }
 
+    /**
+     * Parse a literal array starting at a token index.
+     *
+     * @param array $t
+     * @param int $i
+     * @param string $close
+     * @return array
+     */
     private static function parse_array(array $t, int $i, string $close): array {
         $arr = [];
         $n = count($t);
@@ -684,6 +1190,13 @@ final class MS_Moodle {
         return [$arr, $i];
     }
 
+    /**
+     * Parse a literal scalar or constant starting at a token index.
+     *
+     * @param array $t
+     * @param int $i
+     * @return array
+     */
     private static function parse_scalar(array $t, int $i): array {
         $tok = $t[$i] ?? null;
         if (is_array($tok)) {
@@ -721,6 +1234,13 @@ final class MS_Moodle {
         return [self::class, $i];
     }
 
+    /**
+     * Index of the semicolon that ends the current statement.
+     *
+     * @param array $t
+     * @param int $i
+     * @return int
+     */
     private static function end_of_stmt(array $t, int $i): int {
         $n = count($t);
         $depth = 0;
@@ -737,6 +1257,9 @@ final class MS_Moodle {
         return $i;
     }
 
+    /**
+     * Read the plugin types and their folders from the Moodle code.
+     */
     private function load_plugin_types(): void {
         $cj = $this->root . '/lib/components.json';
         if (!is_file($cj)) {
@@ -748,14 +1271,14 @@ final class MS_Moodle {
             if (!is_dir($abs)) {
                 $abs = $this->webroot . '/' . preg_replace('#^public/#', '', $rel);
             }
-            $this->pluginTypes[$type] = $abs;
+            $this->plugintypes[$type] = $abs;
         }
         // Subplugin types declared by plugins (paths are relative to the web root).
-        foreach ($this->pluginTypes as $type => $dir) {
+        foreach ($this->plugintypes as $type => $dir) {
             foreach (glob($dir . '/*/db/subplugins.json') ?: [] as $sj) {
                 $s = json_decode((string) @file_get_contents($sj), true) ?: [];
                 foreach (($s['plugintypes'] ?? []) as $st => $rel) {
-                    $this->pluginTypes[$st] = $this->webroot . '/' . preg_replace('#^public/#', '', $rel);
+                    $this->plugintypes[$st] = $this->webroot . '/' . preg_replace('#^public/#', '', $rel);
                 }
             }
         }
@@ -767,18 +1290,28 @@ final class MS_Moodle {
         $this->standard = $p['standard'] ?? [];
     }
 
-    /** All installed plugin directories: [component => [type, name, dir, standard]] */
+    /**
+     * All installed plugin directories: [component => [type, name, dir, standard]]
+     *
+     * @return array
+     */
     public function plugins(): array {
         $out = [];
-        foreach ($this->pluginTypes as $type => $dir) {
+        foreach ($this->plugintypes as $type => $dir) {
             foreach (glob($dir . '/*', GLOB_ONLYDIR) ?: [] as $pd) {
                 $name = basename($pd);
                 // Same folders Moodle's core_component ignores in plugin type directories.
-                if (!preg_match('/^[a-z][a-z0-9_]*$/', $name) || in_array($name, ['amd', 'classes', 'simpletest', 'tests', 'templates', 'yui'], true)) {
+                if (
+                    !preg_match('/^[a-z][a-z0-9_]*$/', $name) || in_array(
+                        $name,
+                        ['amd', 'classes', 'simpletest', 'tests', 'templates', 'yui'],
+                        true
+                    )
+                ) {
                     continue;
                 }
                 // Skip directories that are themselves plugin type roots (e.g. mod/assign/submission).
-                if (in_array($pd, $this->pluginTypes, true)) {
+                if (in_array($pd, $this->plugintypes, true)) {
                     continue;
                 }
                 $std = in_array($name, $this->standard[$type] ?? [], true);
@@ -789,16 +1322,28 @@ final class MS_Moodle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Database (read-only, PDO)
-// ---------------------------------------------------------------------------
+// Database (read-only, PDO).
 
+/**
+ * Read-only connection to the Moodle database.
+ *
+ * @package    tool_siteshield
+ */
 final class MS_DB {
     /** @var PDO */
     public $pdo;
+    /** @var string Table prefix. */
     public $prefix;
+    /** @var string PDO driver name. */
     public $driver;
 
+    /**
+     * Connect read-only with the credentials from config.php.
+     *
+     * @param MS_Moodle $m
+     * @param MS_Report $r
+     * @return self|null
+     */
     public static function connect(MS_Moodle $m, MS_Report $r): ?self {
         $c = $m->cfg;
         $type = (string) ($c['dbtype'] ?? '');
@@ -812,7 +1357,9 @@ final class MS_DB {
                 $r->note('Database checks skipped: the pdo_mysql PHP extension is not installed for the CLI.');
                 return null;
             }
-            $dsn = 'mysql:dbname=' . $name . ';charset=utf8mb4;' . ($sock && $sock !== '1' ? 'unix_socket=' . $sock : 'host=' . $host . ($port ? ';port=' . $port : ''));
+            $dsn = 'mysql:dbname=' . $name . ';charset=utf8mb4;' . (
+                $sock && $sock !== '1' ? 'unix_socket=' . $sock : 'host=' . $host . ($port ? ';port=' . $port : '')
+            );
             $driver = 'mysql';
         } else if ($type === 'pgsql') {
             if (!extension_loaded('pdo_pgsql')) {
@@ -823,7 +1370,10 @@ final class MS_DB {
             $dsn = 'pgsql:dbname=' . $name . ';host=' . $h . ($port ? ';port=' . $port : '');
             $driver = 'pgsql';
         } else {
-            $r->note('Database checks skipped: database type "' . $type . '" is not supported by Site Shield yet (MySQL, MariaDB and PostgreSQL are).');
+            $r->note(
+                'Database checks skipped: database type "' . $type . '" is not supported by Site Shield yet (MySQL, MariaDB and '
+                    . 'PostgreSQL are).'
+            );
             return null;
         }
         if ($name === '' || !array_key_exists('dbpass', $c) || $c['dbpass'] === null) {
@@ -842,16 +1392,33 @@ final class MS_DB {
                 @$pdo->exec('SET SESSION TRANSACTION READ ONLY');
             }
         } catch (\Throwable $e) {
-            $r->note('Database checks skipped: could not connect (' . preg_replace('/password=\S+/i', 'password=***', $e->getMessage()) . ').');
+            $r->note(
+                'Database checks skipped: could not connect (' . preg_replace(
+                    '/password=\S+/i',
+                    'password=***',
+                    $e->getMessage()
+                ) . ').'
+            );
             return null;
         }
         $db = new self();
         $db->pdo = $pdo;
         $db->prefix = (string) ($c['prefix'] ?? 'mdl_');
+        if (!preg_match('/^[a-z0-9_]{0,40}$/i', $db->prefix)) {
+            $r->note('Database checks skipped: the table prefix in config.php is not a plain name.');
+            return null;
+        }
         $db->driver = $driver;
         return $db;
     }
 
+    /**
+     * All rows for a query with placeholders.
+     *
+     * @param string $sql
+     * @param array $params
+     * @return array
+     */
     public function all(string $sql, array $params = []): array {
         $sql = str_replace('{', $this->prefix, str_replace('}', '', $sql));
         try {
@@ -862,10 +1429,24 @@ final class MS_DB {
             return [];
         }
     }
+    /**
+     * The first row for a query with placeholders.
+     *
+     * @param string $sql
+     * @param array $params
+     * @return mixed
+     */
     public function one(string $sql, array $params = []) {
         $r = $this->all($sql, $params);
         return $r ? reset($r[0]) : null;
     }
+    /**
+     * A setting from the config or config_plugins table.
+     *
+     * @param string $name
+     * @param string $plugin
+     * @return mixed
+     */
     public function config(string $name, string $plugin = '') {
         if ($plugin === '') {
             return $this->one('SELECT value FROM {config} WHERE name = ?', [$name]);
@@ -874,11 +1455,29 @@ final class MS_DB {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Host checks: the PHP runtime (PHP2Shell), host persistence, IoCs and logs.
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
-/** Find the user the web server / PHP workers run as. */
+// Host checks: the PHP runtime (PHP2Shell), host persistence, IoCs and logs.
+
+/**
+ * Find the user the web server / PHP workers run as.
+ *
+ * @param MS_Moodle|null $m
+ * @return string
+ */
 function ms_web_user(?MS_Moodle $m): string {
     static $cached = null;
     if ($cached !== null) {
@@ -887,7 +1486,13 @@ function ms_web_user(?MS_Moodle $m): string {
     $ps = ms_cmd('ps -eo user:32,comm');
     $counts = [];
     foreach (explode("\n", $ps) as $line) {
-        if (preg_match('/^(\S+)\s+(php-fpm\S*|apache2|httpd|nginx|lsphp\S*|php-cgi\S*|litespeed|frankenphp)$/', trim($line), $mm) && $mm[1] !== 'root') {
+        if (
+            preg_match(
+                '/^(\S+)\s+(php-fpm\S*|apache2|httpd|nginx|lsphp\S*|php-cgi\S*|litespeed|frankenphp)$/',
+                trim($line),
+                $mm
+            ) && $mm[1] !== 'root'
+        ) {
             $counts[$mm[1]] = ($counts[$mm[1]] ?? 0) + (ms_starts($mm[2], 'php') || ms_starts($mm[2], 'lsphp') ? 2 : 1);
         }
     }
@@ -909,7 +1514,12 @@ function ms_web_user(?MS_Moodle $m): string {
     return $cached = 'www-data';
 }
 
-/** Return [upstreamVersion, packageVersion|null, cveInChangelog bool|null] for a PHP branch. */
+/**
+ * Return [upstreamVersion, packageVersion|null, cveInChangelog bool|null] for a PHP branch.
+ *
+ * @param string $branch
+ * @return array
+ */
 function ms_php_package_info(string $branch): array {
     $pkgver = null;
     $patched = null;
@@ -947,7 +1557,12 @@ function ms_php_package_info(string $branch): array {
             }
         }
     } else if (ms_which('rpm')) {
-        $line = trim(ms_cmd('rpm -qa --qf "%{NAME} %{VERSION}-%{RELEASE}\n" | grep -E "^(php|php' . preg_replace('/\D/', '', $branch) . '[a-z-]*)-common " | head -1'));
+        $line = trim(
+            ms_cmd(
+                'rpm -qa --qf "%{NAME} %{VERSION}-%{RELEASE}\n" | grep -E "^(php|php' . preg_replace('/\D/', '', $branch)
+                    . '[a-z-]*)-common " | head -1'
+            )
+        );
         if ($line !== '') {
             [$name, $pkgver] = explode(' ', $line, 2);
             $txt = ms_cmd('rpm -q --changelog ' . escapeshellarg($name) . ' | head -c 400000');
@@ -957,7 +1572,30 @@ function ms_php_package_info(string $branch): array {
     return [$pkgver, $patched];
 }
 
-/** Find PHP runtimes on the box: list of [label, version, sapi, path]. */
+/**
+ * Whether every folder above a file belongs to root and cannot be changed by anyone else.
+ *
+ * @param string $path
+ * @return bool
+ */
+function ms_owned_by_root_up(string $path): bool {
+    for ($p = dirname($path); $p !== '' && $p !== '.'; $p = dirname($p)) {
+        $st = @stat($p);
+        if (!$st || $st['uid'] !== 0 || ($st['mode'] & 0022)) {
+            return false;
+        }
+        if ($p === '/') {
+            break;
+        }
+    }
+    return true;
+}
+
+/**
+ * Find PHP runtimes on the box: list of [label, version, sapi, path].
+ *
+ * @return array
+ */
 function ms_php_runtimes(): array {
     $found = [];
     $seen = [];
@@ -982,15 +1620,37 @@ function ms_php_runtimes(): array {
             continue;
         }
         $seen[$real] = true;
+        // Root only runs programs that root owns and nobody else can change.
+        $st = @stat($real);
+        if (ms_is_root() && (!$st || $st['uid'] !== 0 || ($st['mode'] & 0022) || !ms_owned_by_root_up($real))) {
+            $found[] = [
+                'label' => $b . ' (not run: not owned by root, or writable by others)',
+                'version' => '?',
+                'sapi' => 'unknown',
+                'path' => $b,
+            ];
+            continue;
+        }
         $v = ms_cmd(escapeshellarg($b) . ' -v');
         if (preg_match('/PHP (\d+\.\d+\.\d+)\S* \(([a-z-]+)\)/', $v, $mm)) {
             $found[] = ['label' => $b, 'version' => $mm[1], 'sapi' => $mm[2], 'path' => $b];
         }
     }
-    // Apache mod_php
-    foreach (array_merge(glob('/usr/lib/apache2/modules/libphp*.so') ?: [], glob('/usr/lib64/httpd/modules/libphp*.so') ?: [], glob('/usr/lib/httpd/modules/libphp*.so') ?: []) as $so) {
+    // Apache mod_php.
+    foreach (
+        array_merge(
+            glob('/usr/lib/apache2/modules/libphp*.so') ?: [],
+            glob('/usr/lib64/httpd/modules/libphp*.so') ?: [],
+            glob('/usr/lib/httpd/modules/libphp*.so') ?: []
+        ) as $so
+    ) {
         $enabled = false;
-        foreach (array_merge(glob('/etc/apache2/mods-enabled/php*.load') ?: [], glob('/etc/httpd/conf.modules.d/*php*.conf') ?: []) as $load) {
+        foreach (
+            array_merge(
+                glob('/etc/apache2/mods-enabled/php*.load') ?: [],
+                glob('/etc/httpd/conf.modules.d/*php*.conf') ?: []
+            ) as $load
+        ) {
             if (ms_contains((string) @file_get_contents($load), basename($so))) {
                 $enabled = true;
             }
@@ -1009,7 +1669,13 @@ function ms_php_runtimes(): array {
                 $ver = $mm[1];
             }
         }
-        $found[] = ['label' => $so . ($enabled ? ' (enabled in Apache)' : ' (installed, not enabled)'), 'version' => $ver ?: ($branch ? $branch . '.?' : '?'), 'sapi' => 'apache2handler', 'path' => $so, 'enabled' => $enabled];
+        $found[] = [
+            'label' => $so . ($enabled ? ' (enabled in Apache)' : ' (installed, not enabled)'),
+            'version' => $ver ?: ($branch ? $branch . '.?' : '?'),
+            'sapi' => 'apache2handler',
+            'path' => $so,
+            'enabled' => $enabled,
+        ];
     }
     if (!$found) {
         $found[] = ['label' => PHP_BINARY, 'version' => PHP_VERSION, 'sapi' => 'cli', 'path' => PHP_BINARY];
@@ -1017,7 +1683,13 @@ function ms_php_runtimes(): array {
     return $found;
 }
 
-/** Effective value of a php.ini directive for a SAPI ini directory set; null if unknown. */
+/**
+ * Effective value of a php.ini directive for a SAPI ini directory set; null if unknown.
+ *
+ * @param array $files
+ * @param string $key
+ * @return string|null
+ */
 function ms_ini_effective(array $files, string $key): ?string {
     $val = null;
     foreach ($files as $f) {
@@ -1029,6 +1701,13 @@ function ms_ini_effective(array $files, string $key): ?string {
     return $val;
 }
 
+/**
+ * Whether a php.ini value means on.
+ *
+ * @param string|null $v
+ * @param bool $default
+ * @return bool
+ */
 function ms_ini_is_on(?string $v, bool $default): bool {
     if ($v === null) {
         return $default;
@@ -1036,28 +1715,50 @@ function ms_ini_is_on(?string $v, bool $default): bool {
     return in_array(strtolower(trim($v, " \"'")), ['1', 'on', 'yes', 'true'], true);
 }
 
-/** List PHP configuration scopes we can read: name => ordered ini files (+ pool overrides). */
+/**
+ * List PHP configuration scopes we can read: name => ordered ini files (+ pool overrides).
+ *
+ * @return array
+ */
 function ms_php_ini_scopes(): array {
     $scopes = [];
     foreach (glob('/etc/php/*/{fpm,apache2,cgi,cli}', GLOB_ONLYDIR | GLOB_BRACE) ?: [] as $d) {
         $files = array_merge([$d . '/php.ini'], glob($d . '/conf.d/*.ini') ?: []);
-        $scopes['PHP ' . basename(dirname($d)) . ' ' . basename($d)] = ['files' => array_filter($files, 'is_file'), 'pools' => glob($d . '/pool.d/*.conf') ?: []];
+        $scopes['PHP ' . basename(dirname($d)) . ' ' . basename($d)] = [
+            'files' => array_filter($files, 'is_file'),
+            'pools' => glob($d . '/pool.d/*.conf') ?: [],
+        ];
     }
     if (is_file('/etc/php.ini')) {
-        $scopes['PHP (/etc/php.ini)'] = ['files' => array_merge(['/etc/php.ini'], glob('/etc/php.d/*.ini') ?: []), 'pools' => glob('/etc/php-fpm.d/*.conf') ?: []];
+        $scopes['PHP (/etc/php.ini)'] = [
+            'files' => array_merge(['/etc/php.ini'], glob('/etc/php.d/*.ini') ?: []),
+            'pools' => glob('/etc/php-fpm.d/*.conf') ?: [],
+        ];
     }
     foreach (glob('/opt/remi/php*/root/etc/php.ini') ?: [] as $f) {
         $base = dirname($f);
-        $scopes['PHP ' . $f] = ['files' => array_merge([$f], glob($base . '/php.d/*.ini') ?: []), 'pools' => glob($base . '/php-fpm.d/*.conf') ?: []];
+        $scopes['PHP ' . $f] = [
+            'files' => array_merge([$f], glob($base . '/php.d/*.ini') ?: []),
+            'pools' => glob($base . '/php-fpm.d/*.conf') ?: [],
+        ];
     }
     foreach (glob('/opt/cpanel/ea-php*/root/etc/php.ini') ?: [] as $f) {
         $base = dirname($f);
-        $scopes['PHP ' . $f] = ['files' => array_merge([$f], glob($base . '/php.d/*.ini') ?: []), 'pools' => glob($base . '/php-fpm.d/*.conf') ?: []];
+        $scopes['PHP ' . $f] = [
+            'files' => array_merge([$f], glob($base . '/php.d/*.ini') ?: []),
+            'pools' => glob($base . '/php-fpm.d/*.conf') ?: [],
+        ];
     }
     return $scopes;
 }
 
-/** Look in FPM pools and Apache config for per-site overrides of a directive. */
+/**
+ * Look in FPM pools and Apache config for per-site overrides of a directive.
+ *
+ * @param array $pools
+ * @param string $key
+ * @return string|null
+ */
 function ms_pool_override(array $pools, string $key): ?string {
     $val = null;
     foreach ($pools as $p) {
@@ -1069,10 +1770,15 @@ function ms_pool_override(array $pools, string $key): ?string {
     return $val;
 }
 
+/**
+ * Check the PHP versions and settings on the server.
+ *
+ * @param MS_Report $r
+ */
 function ms_check_php(MS_Report $r): void {
     MS_CLI::section('PHP runtime (PHP2Shell and friends)');
     $runtimes = ms_php_runtimes();
-    $modphpEnabled = false;
+    $modphpenabled = false;
     $vulnerable = [];
     foreach ($runtimes as $rt) {
         $v = $rt['version'];
@@ -1080,65 +1786,121 @@ function ms_check_php(MS_Report $r): void {
         [$pkgver, $patched] = $branch ? ms_php_package_info($branch) : [null, null];
         $label = $rt['label'] . ' — PHP ' . $v . ($pkgver ? ' (package ' . $pkgver . ')' : '');
         if (($rt['sapi'] === 'apache2handler') && !empty($rt['enabled'])) {
-            $modphpEnabled = true;
+            $modphpenabled = true;
         }
         if ($patched === true) {
-            $r->pass('PHP', 'PHP2Shell fixes are in this build', $label . ': the package changelog lists CVE-2026-109618 and CVE-2026-109619.');
+            $r->pass(
+                'PHP',
+                'PHP2Shell fixes are in this build',
+                $label . ': the package changelog lists CVE-2026-109618 and CVE-2026-109619.'
+            );
             continue;
         }
         if ($branch !== '' && version_compare($branch, '8.2', '<')) {
-            $r->add('critical', 'PHP', 'End-of-life PHP ' . $branch . ' has no upstream PHP2Shell fix', $label,
-                'PHP ' . $branch . ' gets no upstream security releases. Unless your vendor backported the PHP2Shell fixes, this server can be taken over without a password. Upgrade PHP (and Moodle if it needs it) or isolate the site.',
-                [$label]);
+            $r->add(
+                'critical',
+                'PHP',
+                'End-of-life PHP ' . $branch . ' has no upstream PHP2Shell fix',
+                $label,
+                'PHP ' . $branch . ' gets no upstream security releases. Unless your vendor backported the PHP2Shell fixes, this '
+                    . 'server can be taken over without a password. Upgrade PHP (and Moodle if it needs it) or isolate the site.',
+                [$label]
+            );
             $vulnerable[] = $rt;
             continue;
         }
         $safe = MS_PHP_SAFE[$branch] ?? null;
         if ($safe === null || !preg_match('/^\d+\.\d+\.\d+$/', $v)) {
-            $r->add('info', 'PHP', 'Could not determine PHP2Shell status', $label, 'Check this PHP build against your vendor\'s notice for CVE-2026-109618 / -109619.');
+            $r->add(
+                'info',
+                'PHP',
+                'Could not determine PHP2Shell status',
+                $label,
+                'Check this PHP build against your vendor\'s notice for CVE-2026-109618 / -109619.'
+            );
             continue;
         }
         if (version_compare($v, $safe, '>=')) {
             $r->pass('PHP', 'PHP ' . $v . ' includes all PHP2Shell fixes', $label);
             continue;
         }
-        $distro = $pkgver && preg_match('/ubuntu|deb\d|\.el\d|\.amzn|\.fc\d/', $pkgver) && !preg_match('/\+ubuntu\d|\+deb\d|sury/', $pkgver);
+        $distro = $pkgver && preg_match(
+            '/ubuntu|deb\d|\.el\d|\.amzn|\.fc\d/',
+            $pkgver
+        ) && !preg_match('/\+ubuntu\d|\+deb\d|sury/', $pkgver);
         if ($distro && $patched === null) {
-            $r->add('high', 'PHP', 'Distribution PHP build: confirm PHP2Shell backport', $label,
-                'Your distribution keeps an older version number and backports fixes. Check its security notice for CVE-2026-109618, CVE-2026-109619 and the 19 Nov follow-up fixes, then run "apt list --upgradable" / "dnf check-update" and update.', [$label]);
+            $r->add(
+                'high',
+                'PHP',
+                'Distribution PHP build: confirm PHP2Shell backport',
+                $label,
+                'Your distribution keeps an older version number and backports fixes. Check its security notice for '
+                    . 'CVE-2026-109618, CVE-2026-109619 and the 19 Nov follow-up fixes, then run "apt list --upgradable" / "dnf '
+                    . 'check-update" and update.',
+                [$label]
+            );
             continue;
         }
         $sev = 'critical';
-        $r->add($sev, 'PHP', 'PHP ' . $v . ' is vulnerable to PHP2Shell (pre-auth remote code execution)', $label,
-            'Update to PHP ' . $safe . ' or later (the 19 Nov 2026 release; the 21 Oct releases were incomplete), then restart every PHP-FPM pool and Apache. CISA lists CVE-2026-109618 as actively exploited.',
-            [$label]);
+        $r->add(
+            $sev,
+            'PHP',
+            'PHP ' . $v . ' is vulnerable to PHP2Shell (pre-auth remote code execution)',
+            $label,
+            'Update to PHP ' . $safe . ' or later (the 19 Nov 2026 release; the 21 Oct releases were incomplete), then restart '
+                . 'every PHP-FPM pool and Apache. CISA lists CVE-2026-109618 as actively exploited.',
+            [$label]
+        );
         $vulnerable[] = $rt;
     }
-    if ($modphpEnabled) {
-        $r->add($vulnerable ? 'critical' : 'high', 'PHP', 'Apache mod_php is enabled', 'Every confirmed PHP2Shell web-server compromise so far ran on Apache mod_php: the bug fires before any PHP script runs, and PHP runs inside the Apache process.',
-            'Switch Apache to PHP-FPM (mpm_event + proxy_fcgi) with a dedicated pool user for Moodle. This also stops one site\'s PHP from reading another\'s files.');
+    if ($modphpenabled) {
+        $r->add(
+            $vulnerable ? 'critical' : 'high',
+            'PHP',
+            'Apache mod_php is enabled',
+            'Every confirmed PHP2Shell web-server compromise so far ran on Apache mod_php: the bug fires before any PHP script '
+                . 'runs, and PHP runs inside the Apache process.',
+            'Switch Apache to PHP-FPM (mpm_event + proxy_fcgi) with a dedicated pool user for Moodle. This also stops one site\'s '
+                . 'PHP from reading another\'s files.'
+        );
     }
 
-    // upload progress: the PHP2Shell trigger.
+    // Upload progress: the PHP2Shell trigger.
     $scopes = ms_php_ini_scopes();
-    $anyOn = false;
+    $anyon = false;
     foreach ($scopes as $name => $s) {
         if (ms_ends($name, ' cli')) {
             continue;
         }
-        $v = ms_pool_override($s['pools'], 'session.upload_progress.enabled') ?? ms_ini_effective($s['files'], 'session.upload_progress.enabled');
+        $v = ms_pool_override(
+            $s['pools'],
+            'session.upload_progress.enabled'
+        ) ?? ms_ini_effective($s['files'], 'session.upload_progress.enabled');
         if (ms_ini_is_on($v, true)) {
-            $anyOn = true;
-            $r->add('high', 'PHP', 'session.upload_progress is ON for ' . $name, 'Session upload progress is the entry point PHP2Shell uses and it is on by default. Moodle core does not use it.',
-                'Set session.upload_progress.enabled = 0 in php.ini (or the FPM pool) and restart PHP. Run "site-shield harden" to generate the file.');
+            $anyon = true;
+            $r->add(
+                'high',
+                'PHP',
+                'session.upload_progress is ON for ' . $name,
+                'Session upload progress is the entry point PHP2Shell uses and it is on by default. Moodle core does not use it.',
+                'Set session.upload_progress.enabled = 0 in php.ini (or the FPM pool) and restart PHP. Run "site-shield harden" to '
+                    . 'generate the file.'
+            );
         }
         $pre = ms_ini_effective($s['files'], 'auto_prepend_file');
         $app = ms_ini_effective($s['files'], 'auto_append_file');
         foreach (['auto_prepend_file' => $pre, 'auto_append_file' => $app] as $k => $val) {
             $val = trim((string) $val, " \"'");
             if ($val !== '' && strtolower($val) !== 'none') {
-                $r->add('high', 'PHP', $k . ' is set for ' . $name, $k . ' = ' . $val . '. This injects code into every PHP request and is a favourite way to persist a backdoor.',
-                    'Confirm you set this on purpose (some WAFs use it). If not, remove it, restart PHP and treat the server as compromised.', [$val]);
+                $r->add(
+                    'high',
+                    'PHP',
+                    $k . ' is set for ' . $name,
+                    $k . ' = ' . $val . '. This injects code into every PHP request and is a favourite way to persist a backdoor.',
+                    'Confirm you set this on purpose (some WAFs use it). If not, remove it, restart PHP and treat the server as '
+                        . 'compromised.',
+                    [$val]
+                );
             }
         }
         foreach (['allow_url_include' => false, 'expose_php' => true, 'display_errors' => false] as $k => $def) {
@@ -1150,18 +1912,32 @@ function ms_check_php(MS_Report $r): void {
         }
     }
     if (!$scopes) {
-        $r->note('No system php.ini directories found; PHP settings for the web were not checked. Check session.upload_progress.enabled in /admin/phpinfo.php.');
-    } else if (!$anyOn) {
+        $r->note(
+            'No system php.ini directories found; PHP settings for the web were not checked. Check session.upload_progress.enabled '
+                . 'in /admin/phpinfo.php.'
+        );
+    } else if (!$anyon) {
         $r->pass('PHP', 'session.upload_progress is off for web PHP');
     }
 }
 
+/**
+ * Whether a string ends with another string.
+ *
+ * @param string $h
+ * @param string $n
+ * @return bool
+ */
 function ms_ends(string $h, string $n): bool {
     return $n === '' || substr($h, -strlen($n)) === $n;
 }
 
-// ---------------------------------------------------------------------------
-
+/**
+ * Why a piece of shell text looks like a backdoor, or null.
+ *
+ * @param string $txt
+ * @return string|null
+ */
 function ms_suspicious_shell_text(string $txt): ?string {
     $pats = [
         '/base64\s+(?:-d|--decode)/' => 'decodes base64',
@@ -1183,54 +1959,95 @@ function ms_suspicious_shell_text(string $txt): ?string {
     return null;
 }
 
+/**
+ * Look for cron jobs, services, keys and shell start-up files that keep an attacker in.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle|null $m
+ */
 function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
     MS_CLI::section('Server backdoors and persistence');
     $webuser = ms_web_user($m);
     $root = ms_is_root();
     if (!$root) {
-        $r->note('Not running as root: crontabs, other users\' files and some process details could not be checked. Run with sudo for a full scan.');
+        $r->note(
+            'Not running as root: crontabs, other users\' files and some process details could not be checked. Run with sudo for a '
+                . 'full scan.'
+        );
     }
     $pw = function_exists('posix_getpwnam') ? @posix_getpwnam($webuser) : false;
     $home = $pw ? $pw['dir'] : '/var/www';
     $shell = $pw ? $pw['shell'] : '';
 
-    // Known IoC files
+    // Known IoC files.
     $hits = 0;
     foreach (MS_IOC_FILES as $f => $why) {
         if (file_exists($f)) {
             $hits++;
-            $r->add('critical', 'Backdoors', 'Known attack file present: ' . $f, $why, 'Treat the server as compromised: isolate it, keep a copy for investigation, and rebuild from clean sources.', [$f]);
+            $r->add(
+                'critical',
+                'Backdoors',
+                'Known attack file present: ' . $f,
+                $why,
+                'Treat the server as compromised: isolate it, keep a copy for investigation, and rebuild from clean sources.',
+                [$f]
+            );
         }
     }
 
-    // Web user SSH keys (PHP2Shell persistence)
+    // Web user SSH keys (PHP2Shell persistence).
     foreach ([$home . '/.ssh/authorized_keys', '/var/www/.ssh/authorized_keys'] as $ak) {
         if (is_file($ak) && filesize($ak) > 0) {
             $hits++;
-            $r->add('critical', 'Backdoors', 'The web server user has SSH keys: ' . $ak, 'Attackers using PHP2Shell add their SSH key to the web user (/var/www/.ssh/authorized_keys) to come back later.',
-                'Unless you put it there on purpose, remove the file, rotate all secrets and investigate.', [$ak]);
+            $r->add(
+                'critical',
+                'Backdoors',
+                'The web server user has SSH keys: ' . $ak,
+                'Attackers using PHP2Shell add their SSH key to the web user (/var/www/.ssh/authorized_keys) to come back later.',
+                'Unless you put it there on purpose, remove the file, rotate all secrets and investigate.',
+                [$ak]
+            );
             break;
         }
     }
     if ($shell && !preg_match('#/(nologin|false)$#', $shell)) {
-        $r->add('low', 'Backdoors', 'Web user "' . $webuser . '" has a login shell (' . $shell . ')', '', 'usermod -s /usr/sbin/nologin ' . $webuser);
+        $r->add(
+            'low',
+            'Backdoors',
+            'Web user "' . $webuser . '" has a login shell (' . $shell . ')',
+            '',
+            'usermod -s /usr/sbin/nologin ' . $webuser
+        );
     }
 
-    // Shell start-up files of the web user
+    // Shell start-up files of the web user.
     foreach (['.bashrc', '.profile', '.bash_profile', '.bash_login', '.zshrc'] as $rc) {
         $f = $home . '/' . $rc;
         if (is_file($f)) {
-            $why = ms_suspicious_shell_text((string) @file_get_contents($f));
+            $why = ms_suspicious_shell_text(ms_read($f, 1048576));
             if ($why) {
                 $hits++;
-                $r->add('critical', 'Backdoors', 'Backdoor in ' . $f, 'The file ' . $why . '. Global Socket campaigns against Moodle put a base64 re-installer here.', 'Remove the lines, kill the processes it started, and investigate how it got there.', [$f]);
+                $r->add(
+                    'critical',
+                    'Backdoors',
+                    'Backdoor in ' . $f,
+                    'The file ' . $why . '. Global Socket campaigns against Moodle put a base64 re-installer here.',
+                    'Remove the lines, kill the processes it started, and investigate how it got there.',
+                    [$f]
+                );
             }
         }
     }
 
-    // Crontabs
-    $crons = array_merge(['/etc/crontab'], glob('/etc/cron.d/*') ?: [], glob('/var/spool/cron/crontabs/*') ?: [], glob('/var/spool/cron/*') ?: [],
-        glob('/etc/cron.hourly/*') ?: [], glob('/etc/cron.daily/*') ?: []);
+    // Crontabs.
+    $crons = array_merge(
+        ['/etc/crontab'],
+        glob('/etc/cron.d/*') ?: [],
+        glob('/var/spool/cron/crontabs/*') ?: [],
+        glob('/var/spool/cron/*') ?: [],
+        glob('/etc/cron.hourly/*') ?: [],
+        glob('/etc/cron.daily/*') ?: []
+    );
     foreach ($crons as $c) {
         if (!is_file($c) || !is_readable($c)) {
             continue;
@@ -1243,17 +2060,31 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
         $why = ms_suspicious_shell_text(implode("\n", $lines));
         if ($why) {
             $hits++;
-            $r->add('critical', 'Backdoors', 'Suspicious scheduled task in ' . $c, 'The cron entry ' . $why . '.', 'Remove it and investigate. Rebuilding the server is safest.', [$c]);
+            $r->add(
+                'critical',
+                'Backdoors',
+                'Suspicious scheduled task in ' . $c,
+                'The cron entry ' . $why . '.',
+                'Remove it and investigate. Rebuilding the server is safest.',
+                [$c]
+            );
         } else if ($owner === $webuser) {
             foreach ($lines as $l) {
                 if (!preg_match('/^[A-Z_]+=/', $l) && !preg_match('#admin/cli/(cron|scheduled_task|adhoc_task)\.php#', $l)) {
-                    $r->add('high', 'Backdoors', 'Unexpected cron job for the web user', 'Crontab of "' . $webuser . '" runs: ' . substr($l, 0, 200), 'The web user should only run Moodle cron. Remove anything else unless you know what it is.', [$c]);
+                    $r->add(
+                        'high',
+                        'Backdoors',
+                        'Unexpected cron job for the web user',
+                        'Crontab of "' . $webuser . '" runs: ' . substr($l, 0, 200),
+                        'The web user should only run Moodle cron. Remove anything else unless you know what it is.',
+                        [$c]
+                    );
                 }
             }
         }
     }
 
-    // Processes started by the web user that should not exist
+    // Processes started by the web user that should not exist.
     $ps = ms_cmd('ps -eo user:32,pid,ppid,etimes,comm,args --no-headers');
     $bad = [];
     foreach (explode("\n", $ps) as $line) {
@@ -1263,7 +2094,13 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
         [, $u, $pid, $ppid, $age, $comm, $args] = $mm;
         $exe = @readlink('/proc/' . $pid . '/exe');
         $reasons = [];
-        if (preg_match('/^(sh|bash|dash|zsh|ksh|nc|ncat|netcat|socat|telnet|perl|python[0-9.]*|ruby|ssh|sshd|gs-net[c]at|defunct|xmrig|kworker.*|kthreadd|\[.*\])$/', $comm)) {
+        if (
+            preg_match(
+                // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+                '/^(sh|bash|dash|zsh|ksh|nc|ncat|netcat|socat|telnet|perl|python[0-9.]*|ruby|ssh|sshd|gs-net[c]at|defunct|xmrig|kworker.*|kthreadd|\[.*\])$/',
+                $comm
+            )
+        ) {
             $reasons[] = 'runs ' . $comm;
         }
         if ($exe && ms_contains($exe, '(deleted)')) {
@@ -1275,7 +2112,13 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
         if ($m && $exe && $m->dataroot() && ms_starts($exe, $m->dataroot() . '/')) {
             $reasons[] = 'runs a program stored in moodledata';
         }
-        if (preg_match('#admin/cli/|cron\.php|clamdscan|clamscan|/usr/bin/(convert|gs|latex|dvips|dvisvgm|pdftoppm|du|aspell|dot|python3?\s+.*moodle)#', $args)) {
+        if (
+            preg_match(
+                // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+                '#admin/cli/|cron\.php|clamdscan|clamscan|/usr/bin/(convert|gs|latex|dvips|dvisvgm|pdftoppm|du|aspell|dot|python3?\s+.*moodle)#',
+                $args
+            )
+        ) {
             $reasons = array_filter($reasons, function ($x) {
                 return !ms_starts($x, 'runs ');
             });
@@ -1286,11 +2129,18 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
     }
     if ($bad) {
         $hits++;
-        $r->add('critical', 'Backdoors', count($bad) . ' suspicious process(es) running as the web user', 'A web server user does not normally run shells, network tools or deleted programs. This is how webshells and PHP2Shell payloads look while active.',
-            'Note the details, then isolate the server. Do not just kill them: they usually come back from cron or .bashrc.', $bad);
+        $r->add(
+            'critical',
+            'Backdoors',
+            count($bad) . ' suspicious process(es) running as the web user',
+            'A web server user does not normally run shells, network tools or deleted programs. This is how webshells and '
+                . 'PHP2Shell payloads look while active.',
+            'Note the details, then isolate the server. Do not just kill them: they usually come back from cron or .bashrc.',
+            $bad
+        );
     }
 
-    // Listening ports owned by the web user
+    // Listening ports owned by the web user.
     $ss = ms_cmd('ss -ltnpH');
     $listen = [];
     foreach (explode("\n", $ss) as $line) {
@@ -1302,15 +2152,37 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
         }
     }
     if ($listen) {
-        $r->add('critical', 'Backdoors', 'The web user is listening on a network port', 'Bind shells and tunnels listen like this.', 'Identify and stop the process, then investigate.', $listen);
+        $r->add(
+            'critical',
+            'Backdoors',
+            'The web user is listening on a network port',
+            'Bind shells and tunnels listen like this.',
+            'Identify and stop the process, then investigate.',
+            $listen
+        );
     }
 
-    // System-level persistence
+    // System-level persistence.
     if (is_file('/etc/ld.so.preload') && trim((string) @file_get_contents('/etc/ld.so.preload')) !== '') {
-        $r->add('critical', 'Backdoors', '/etc/ld.so.preload is in use', 'Libraries listed here load into every program. Rootkits use it to hide.', 'Check every library listed. If you did not add them, the server is rooted: rebuild it.', [trim((string) file_get_contents('/etc/ld.so.preload'))]);
+        $r->add(
+            'critical',
+            'Backdoors',
+            '/etc/ld.so.preload is in use',
+            'Libraries listed here load into every program. Rootkits use it to hide.',
+            'Check every library listed. If you did not add them, the server is rooted: rebuild it.',
+            [trim((string) file_get_contents('/etc/ld.so.preload'))]
+        );
     }
-    if (is_file('/etc/pam.d/su') && preg_match('/^\s*auth\s+\S+\s+pam_permit\.so/m', (string) @file_get_contents('/etc/pam.d/su'))) {
-        $r->add('critical', 'Backdoors', '/etc/pam.d/su lets anyone become root', 'pam_permit.so in the su auth stack is the Fragnesia (CVE-2026-46300) privilege escalation seen after PHP2Shell.', 'The server is rooted. Rebuild it and update the kernel.');
+    if (
+        is_file('/etc/pam.d/su') && preg_match('/^\s*auth\s+\S+\s+pam_permit\.so/m', (string) @file_get_contents('/etc/pam.d/su'))
+    ) {
+        $r->add(
+            'critical',
+            'Backdoors',
+            '/etc/pam.d/su lets anyone become root',
+            'pam_permit.so in the su auth stack is the Fragnesia (CVE-2026-46300) privilege escalation seen after PHP2Shell.',
+            'The server is rooted. Rebuild it and update the kernel.'
+        );
     }
     $uid0 = [];
     foreach (explode("\n", (string) @file_get_contents('/etc/passwd')) as $l) {
@@ -1325,21 +2197,42 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
     foreach (array_merge(['/etc/sudoers'], glob('/etc/sudoers.d/*') ?: []) as $sf) {
         $t = (string) @file_get_contents($sf);
         if ($t !== '' && preg_match('/^\s*' . preg_quote($webuser, '/') . '\s+ALL/m', $t)) {
-            $r->add('critical', 'Backdoors', 'The web user can use sudo (' . $sf . ')', 'Anyone who gets a webshell becomes root.', 'Remove the sudo rule.', [$sf]);
+            $r->add(
+                'critical',
+                'Backdoors',
+                'The web user can use sudo (' . $sf . ')',
+                'Anyone who gets a webshell becomes root.',
+                'Remove the sudo rule.',
+                [$sf]
+            );
         }
     }
-    foreach (array_merge(glob('/etc/systemd/system/*.service') ?: [], glob('/etc/systemd/system/*/*.service') ?: [], glob('/lib/systemd/system/*.service') ?: [], ['/etc/rc.local']) as $u) {
+    foreach (
+        array_merge(
+            glob('/etc/systemd/system/*.service') ?: [],
+            glob('/etc/systemd/system/*/*.service') ?: [],
+            glob('/lib/systemd/system/*.service') ?: [],
+            ['/etc/rc.local']
+        ) as $u
+    ) {
         if (!is_file($u) || is_link($u)) {
             continue;
         }
         $t = (string) @file_get_contents($u);
         $why = ms_suspicious_shell_text($t);
         if ($why && !preg_match('#^/lib/systemd/system/(systemd-|tmp|apt|dpkg|snap|cloud|plymouth)#', $u)) {
-            $r->add('critical', 'Backdoors', 'Suspicious start-up service: ' . $u, 'It ' . $why . '. PHP2Shell operators persisted with systemd units and rc.local.', 'Disable it and investigate.', [$u]);
+            $r->add(
+                'critical',
+                'Backdoors',
+                'Suspicious start-up service: ' . $u,
+                'It ' . $why . '. PHP2Shell operators persisted with systemd units and rc.local.',
+                'Disable it and investigate.',
+                [$u]
+            );
         }
     }
 
-    // Executables dropped in temp folders by the web user
+    // Executables dropped in temp folders by the web user.
     $drops = [];
     foreach (['/tmp', '/var/tmp', '/dev/shm'] as $d) {
         foreach (ms_walk($d) as $f) {
@@ -1356,12 +2249,25 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
         }
     }
     if ($drops) {
-        $r->add('critical', 'Backdoors', 'Programs saved in temp folders by the web user', 'Webshells and PHP2Shell payloads drop tools in /tmp, /var/tmp and /dev/shm.', 'Keep copies for investigation, then remove them. Mount /tmp and /dev/shm with noexec.', $drops);
+        $r->add(
+            'critical',
+            'Backdoors',
+            'Programs saved in temp folders by the web user',
+            'Webshells and PHP2Shell payloads drop tools in /tmp, /var/tmp and /dev/shm.',
+            'Keep copies for investigation, then remove them. Mount /tmp and /dev/shm with noexec.',
+            $drops
+        );
     }
     $mounts = (string) @file_get_contents('/proc/mounts');
     foreach (['/tmp', '/dev/shm'] as $mp) {
         if (preg_match('#^\S+\s+' . preg_quote($mp, '#') . '\s+\S+\s+(\S+)#m', $mounts, $mm) && !ms_contains($mm[1], 'noexec')) {
-            $r->add('low', 'Hardening', $mp . ' allows running programs', 'Mounting it with noexec stops many dropped payloads from running.', 'Add noexec,nosuid,nodev to ' . $mp . ' in /etc/fstab.');
+            $r->add(
+                'low',
+                'Hardening',
+                $mp . ' allows running programs',
+                'Mounting it with noexec stops many dropped payloads from running.',
+                'Add noexec,nosuid,nodev to ' . $mp . ' in /etc/fstab.'
+            );
         }
     }
     if (!$hits && !$bad && !$drops) {
@@ -1369,10 +2275,14 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Log hunting
-// ---------------------------------------------------------------------------
+// Log hunting.
 
+/**
+ * Web server access logs to read.
+ *
+ * @param array $opts
+ * @return array
+ */
 function ms_log_files(array $opts): array {
     if (!empty($opts['logs'])) {
         $files = [];
@@ -1381,7 +2291,8 @@ function ms_log_files(array $opts): array {
         }
         return $files;
     }
-    $globs = ['/var/log/apache2/*.log*', '/var/log/httpd/*log*', '/var/log/nginx/*.log*', '/var/log/php*fpm*.log*', '/var/log/php-fpm/*.log*',
+    $globs = ['/var/log/apache2/*.log*', '/var/log/httpd/*log*', '/var/log/nginx/*.log*', '/var/log/php*fpm*.log*',
+        '/var/log/php-fpm/*.log*',
         '/var/log/lsws/*.log*', '/usr/local/lsws/logs/*.log*', '/var/log/virtualmin/*_log*', '/var/www/vhosts/*/logs/*log*'];
     $files = [];
     foreach ($globs as $g) {
@@ -1406,6 +2317,12 @@ function ms_log_files(array $opts): array {
     return $out;
 }
 
+/**
+ * Look in web server logs for known exploit requests.
+ *
+ * @param MS_Report $r
+ * @param array $opts
+ */
 function ms_check_logs(MS_Report $r, array $opts): void {
     MS_CLI::section('Web and PHP logs');
     $files = ms_log_files($opts);
@@ -1421,7 +2338,10 @@ function ms_check_logs(MS_Report $r, array $opts): void {
     $scan = 0;
     $window = [];
     $iplist = array_flip(MS_IOC_IPS);
-    $shellre = ms_b64('Iy8oPzpsb2NhbC9tb29kbGVfd2Vic2hlbGwvfHdlYnNoZWxsXC5waHB8d3NvXC5waHB8YWxmYVx3KlwucGhwfHNoZWxsXC5waHB8Yzk5XC5waHB8cjU3XC5waHB8YjM3NGt8aW5kb3hwbG9pdHx1cFwucGhwfHhsZWV0fHdwLWxvZ2luXC5waHBcP2NtZCkjaQ==');
+    $shellre = ms_b64(
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+        'Iy8oPzpsb2NhbC9tb29kbGVfd2Vic2hlbGwvfHdlYnNoZWxsXC5waHB8d3NvXC5waHB8YWxmYVx3KlwucGhwfHNoZWxsXC5waHB8Yzk5XC5waHB8cjU3XC5waHB8YjM3NGt8aW5kb3hwbG9pdHx1cFwucGhwfHhsZWV0fHdwLWxvZ2luXC5waHBcP2NtZCkjaQ=='
+    );
     foreach ($files as $f) {
         $h = ms_ends($f, '.gz') ? @gzopen($f, 'rb') : @fopen($f, 'rb');
         if (!$h) {
@@ -1438,7 +2358,12 @@ function ms_check_logs(MS_Report $r, array $opts): void {
                 break;
             }
             // Error log signals for PHP2Shell.
-            if (ms_contains($line, 'exhausted') && preg_match('/Allowed memory size of \d+ bytes exhausted.*in Unknown on line 0/', $line)) {
+            if (
+                ms_contains($line, 'exhausted') && preg_match(
+                    '/Allowed memory size of \d+ bytes exhausted.*in Unknown on line 0/',
+                    $line
+                )
+            ) {
                 $err['oom'][] = $f . ': ' . trim(substr($line, 0, 220));
                 continue;
             }
@@ -1492,38 +2417,94 @@ function ms_check_logs(MS_Report $r, array $opts): void {
         $ev = array_map(function ($x) {
             return implode(' ', $x);
         }, array_slice($hit200, 0, 25));
-        $r->add('critical', 'Logs', 'Webshell addresses answered successfully', 'Requests for known webshell paths returned a success status, so a webshell was very likely present and used.', 'Check each path on disk, then treat the site as compromised.', $ev);
+        $r->add(
+            'critical',
+            'Logs',
+            'Webshell addresses answered successfully',
+            'Requests for known webshell paths returned a success status, so a webshell was very likely present and used.',
+            'Check each path on disk, then treat the site as compromised.',
+            $ev
+        );
     } else if ($iocpaths) {
-        $r->add('info', 'Logs', count($iocpaths) . ' probes for known webshell paths (all failed)', 'Bots constantly scan for webshells such as local/moodle_webshell/webshell.php. None of these succeeded.', '');
+        $r->add(
+            'info',
+            'Logs',
+            count($iocpaths) . ' probes for known webshell paths (all failed)',
+            'Bots constantly scan for webshells such as local/moodle_webshell/webshell.php. None of these succeeded.',
+            ''
+        );
     }
     if ($bursts) {
         $ev = [];
         foreach ($bursts as $ip => $ts) {
             $ev[] = $ip . ' at ' . $ts;
         }
-        $r->add('high', 'Logs', 'PHP2Shell-style request bursts seen', 'Groups of 3+ POST requests to / or /index.php within 10 seconds and with no User-Agent. The public PHP2Shell chain sends four such requests.',
-            'If PHP was unpatched at that time, hunt for compromise from that date and consider rebuilding.', array_slice($ev, 0, 25));
+        $r->add(
+            'high',
+            'Logs',
+            'PHP2Shell-style request bursts seen',
+            'Groups of 3+ POST requests to / or /index.php within 10 seconds and with no User-Agent. The public PHP2Shell chain '
+                . 'sends four such requests.',
+            'If PHP was unpatched at that time, hunt for compromise from that date and consider rebuilding.',
+            array_slice($ev, 0, 25)
+        );
     }
     if ($iocips) {
         $ev = [];
         foreach ($iocips as $ip => $c) {
             $ev[] = $ip . ' (' . $c . ' requests)';
         }
-        $r->add('high', 'Logs', 'Requests from IP addresses tied to PHP2Shell attacks', '', 'Block these addresses and review what they requested.', $ev);
+        $r->add(
+            'high',
+            'Logs',
+            'Requests from IP addresses tied to PHP2Shell attacks',
+            '',
+            'Block these addresses and review what they requested.',
+            $ev
+        );
     }
     if ($err['oom'] || $err['heap']) {
-        $r->add('high', 'Logs', 'PHP memory-corruption errors in the logs', '"Allowed memory size ... in Unknown on line 0" and "zend_mm_heap corrupted" are the error traces left by PHP2Shell exploit attempts.',
-            'Match the times against your PHP patch date. If they came before the patch, look for webshells and new admin users from that time.', array_slice(array_merge($err['oom'], $err['heap']), 0, 20));
+        $r->add(
+            'high',
+            'Logs',
+            'PHP memory-corruption errors in the logs',
+            '"Allowed memory size ... in Unknown on line 0" and "zend_mm_heap corrupted" are the error traces left by PHP2Shell '
+                . 'exploit attempts.',
+            'Match the times against your PHP patch date. If they came before the patch, look for webshells and new admin users '
+                . 'from that time.',
+            array_slice(array_merge($err['oom'], $err['heap']), 0, 20)
+        );
     }
     if ($err['sessid']) {
-        $r->add('medium', 'Logs', 'Malformed session ID warnings', '"Session ID is too long or contains illegal characters" appears during PHP2Shell exploitation (and sometimes from scanners).', 'Correlate with the other signals.', array_slice($err['sessid'], 0, 10));
+        $r->add(
+            'medium',
+            'Logs',
+            'Malformed session ID warnings',
+            '"Session ID is too long or contains illegal characters" appears during PHP2Shell exploitation (and sometimes from '
+                . 'scanners).',
+            'Correlate with the other signals.',
+            array_slice($err['sessid'], 0, 10)
+        );
     }
     if (count($err['segv']) > 3) {
-        $r->add('medium', 'Logs', count($err['segv']) . ' PHP/Apache segmentation faults', 'Crashing PHP workers are a sign of memory-corruption exploit attempts.', 'Correlate times with other signals.', array_slice($err['segv'], 0, 10));
+        $r->add(
+            'medium',
+            'Logs',
+            count($err['segv']) . ' PHP/Apache segmentation faults',
+            'Crashing PHP workers are a sign of memory-corruption exploit attempts.',
+            'Correlate times with other signals.',
+            array_slice($err['segv'], 0, 10)
+        );
     }
     if ($addon) {
-        $r->add('medium', 'Logs', 'Plugins were uploaded through the web interface', 'Uploading a plugin ZIP is how webshell plugins (local/moodle_webshell) get installed by anyone who gets admin access.',
-            'Confirm each upload was you. Then set $CFG->disableupdateautodeploy = true; in config.php.', array_slice($addon, 0, 20));
+        $r->add(
+            'medium',
+            'Logs',
+            'Plugins were uploaded through the web interface',
+            'Uploading a plugin ZIP is how webshell plugins (local/moodle_webshell) get installed by anyone who gets admin access.',
+            'Confirm each upload was you. Then set $CFG->disableupdateautodeploy = true; in config.php.',
+            array_slice($addon, 0, 20)
+        );
     }
     $r->note('Log hunt read ' . count($files) . ' log file(s), ' . number_format($scan) . ' access-log lines.');
     if (!$hit200 && !$bursts && !$iocips && !$err['oom'] && !$err['heap']) {
@@ -1531,11 +2512,30 @@ function ms_check_logs(MS_Report $r, array $opts): void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Moodle checks: version, config.php, file permissions, moodledata, database.
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
-/** True if Moodle $release (e.g. "4.5.10+") is older than the fix for its branch in $fixed. */
+// Moodle checks: version, config.php, file permissions, moodledata, database.
+
+/**
+ * True if Moodle $release (e.g. "4.5.10+") is older than the fix for its branch in $fixed.
+ *
+ * @param string $release
+ * @param array $fixed
+ * @return bool
+ */
 function ms_release_before(string $release, array $fixed): bool {
     if (!preg_match('/^(\d+)\.(\d+)(?:\.(\d+))?/', $release, $m)) {
         return false;
@@ -1555,12 +2555,69 @@ function ms_release_before(string $release, array $fixed): bool {
     return version_compare($mm, $min, '<');
 }
 
+/**
+ * Folder for downloaded clean copies of Moodle and plugins. It decides what counts as "official", so it
+ * must belong to the engine's user alone: never a shared folder another account could fill first.
+ *
+ * @param array $opts
+ * @return string
+ */
 function ms_cache_dir(array $opts): string {
-    $d = $opts['cache'] ?? (ms_is_root() ? '/var/cache/site-shield' : sys_get_temp_dir() . '/site-shield-cache');
-    @mkdir($d, 0700, true);
-    return $d;
+    static $fallback = null;
+    if (!empty($opts['cache'])) {
+        $d = rtrim((string) $opts['cache'], '/');
+        @mkdir($d, 0700, true);
+    } else {
+        $uid = function_exists('posix_geteuid') ? posix_geteuid() : 0;
+        $d = ms_is_root() ? '/var/cache/site-shield' : sys_get_temp_dir() . '/site-shield-cache-' . $uid;
+        ms_secure_dir($d, 0700);
+    }
+    $st = @lstat($d);
+    $uid = function_exists('posix_geteuid') ? posix_geteuid() : ($st['uid'] ?? 0);
+    // A folder the caller chose (the plugin uses Moodle's own local cache) only has to be ours; the shared.
+    // Default must also be closed to everyone else.
+    $closed = $st && (!empty($opts['cache']) ? !($st['mode'] & 0002) : !($st['mode'] & 0077));
+    if ($st && !is_link($d) && is_dir($d) && $st['uid'] === $uid && $closed) {
+        return $d;
+    }
+    // Someone else owns it or can read or write it: use a private folder for this run only.
+    if ($fallback === null) {
+        $fallback = sys_get_temp_dir() . '/site-shield-' . bin2hex(random_bytes(8));
+        @mkdir($fallback, 0700);
+    }
+    return $fallback;
 }
 
+/**
+ * The moodledata folder to leave out of code scans, or '' to scan everything.
+ *
+ * moodledata is only skipped when it is outside the web root and Site Shield is sure where it is (root
+ * enrolled it, or config.php sets it plainly and it holds Moodle's filedir). A config.php that claims
+ * a code folder is moodledata must not hide that folder from the scan.
+ *
+ * @param MS_Moodle $m
+ * @return string
+ */
+function ms_dataroot_skip(MS_Moodle $m): string {
+    $real = realpath($m->dataroot()) ?: '';
+    if ($real === '' || !is_dir($real) || ms_starts($real . '/', rtrim($m->webroot, '/') . '/')) {
+        return '';
+    }
+    if ($m->enrolled !== null) {
+        return $real;
+    }
+    $sure = !isset($m->uncertain_keys()['dataroot']) && is_dir($real . '/filedir');
+    return $sure ? $real : '';
+}
+
+/**
+ * Check the Moodle release against the latest security releases.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param MS_DB|null $db
+ */
 function ms_check_version(MS_Report $r, MS_Moodle $m, array $opts, ?MS_DB $db): void {
     MS_CLI::section('Moodle version');
     $rel = $m->short_release();
@@ -1573,13 +2630,21 @@ function ms_check_version(MS_Report $r, MS_Moodle $m, array $opts, ?MS_DB $db): 
 
     // Online: ask moodle.org which updates exist for this exact version (same API Moodle uses).
     if (empty($opts['offline']) && isset($m->version['version'])) {
-        $url = 'https://download.moodle.org/api/1.3/updates.php?format=json&version=' . rawurlencode((string) $m->version['version']) . '&branch=' . rawurlencode($branch);
+        $url = 'https://download.moodle.org/api/1.3/updates.php?format=json&version=' . rawurlencode(
+            (string) $m->version['version']
+        ) . '&branch=' . rawurlencode($branch);
         $json = json_decode((string) ms_http_get($url, 20), true);
         if (is_array($json) && isset($json['updates'])) {
             $best = null;
             foreach (($json['updates']['core'] ?? []) as $u) {
                 if ((int) ($u['maturity'] ?? 0) >= 200 && (string) ($u['branch'] ?? $branch) === $branch) {
-                    if (!$best || version_compare(preg_replace('/[^\d.].*$/', '', $u['release']), preg_replace('/[^\d.].*$/', '', $best['release']), '>')) {
+                    if (
+                        !$best || version_compare(
+                            preg_replace('/[^\d.].*$/', '', $u['release']),
+                            preg_replace('/[^\d.].*$/', '', $best['release']),
+                            '>'
+                        )
+                    ) {
                         $best = $u;
                     }
                 }
@@ -1587,24 +2652,44 @@ function ms_check_version(MS_Report $r, MS_Moodle $m, array $opts, ?MS_DB $db): 
             if ($best && preg_match('/^(\d+\.\d+(?:\.\d+)?)/', $best['release'], $mm)) {
                 $latest = $mm[1];
             } else if ($best === null && $latest && version_compare(rtrim($rel, '+'), $latest, '<')) {
-                $latest = rtrim($rel, '+'); // moodle.org reports nothing newer: trust it.
+                $latest = rtrim($rel, '+'); // Moodle.org reports nothing newer: trust it.
             }
             $r->note('Moodle update information came live from download.moodle.org.');
         } else {
-            $r->note('Could not reach download.moodle.org; Moodle versions were compared with Site Shield\'s built-in list (' . MS_DATA_DATE . ').');
+            $r->note(
+                'Could not reach download.moodle.org; Moodle versions were compared with Site Shield\'s built-in list ('
+                    . MS_DATA_DATE . ').'
+            );
         }
     }
 
     if (!$info) {
-        $r->add(version_compare($rel, '4.5', '<') ? 'critical' : 'info', 'Moodle', 'Moodle ' . $m->release . ' (branch ' . $branch . ')',
-            version_compare($rel, '4.5', '<') ? 'This Moodle version no longer gets security fixes, and many known holes are public.' : 'Branch not in Site Shield\'s list yet.',
-            'Upgrade to a supported Moodle release (4.5 LTS or newer).');
+        $r->add(
+            version_compare($rel, '4.5', '<') ? 'critical' : 'info',
+            'Moodle',
+            'Moodle ' . $m->release . ' (branch ' . $branch . ')',
+            version_compare($rel, '4.5', '<') ? 'This Moodle version no longer gets security fixes, and many known holes are '
+                . 'public.' : 'Branch not in Site Shield\'s list yet.',
+            'Upgrade to a supported Moodle release (4.5 LTS or newer).'
+        );
     } else if (!$supported) {
-        $r->add('high', 'Moodle', 'Moodle ' . $info[2] . ' no longer gets security fixes', 'Installed: ' . $m->release . '. Security fixes published since support ended are public but will never reach this version.',
-            'Upgrade to Moodle 4.5 LTS or a current 5.x release.');
+        $r->add(
+            'high',
+            'Moodle',
+            'Moodle ' . $info[2] . ' no longer gets security fixes',
+            'Installed: ' . $m->release . '. Security fixes published since support ended are public but will never reach this '
+                . 'version.',
+            'Upgrade to Moodle 4.5 LTS or a current 5.x release.'
+        );
     } else if ($latest && version_compare(rtrim($rel, '+'), $latest, '<')) {
-        $r->add('high', 'Moodle', 'Moodle security update available: ' . $rel . ' → ' . $latest, 'Installed: ' . $m->release . '. Every point release closes published security holes (2026 alone: SQL injections, an RCE in the Google Drive repository, auth bypasses, file read).',
-            'Upgrade to ' . $latest . ' (git pull or replace the code, then php admin/cli/upgrade.php).');
+        $r->add(
+            'high',
+            'Moodle',
+            'Moodle security update available: ' . $rel . ' → ' . $latest,
+            'Installed: ' . $m->release . '. Every point release closes published security holes (2026 alone: SQL injections, an '
+                . 'RCE in the Google Drive repository, auth bypasses, file read).',
+            'Upgrade to ' . $latest . ' (git pull or replace the code, then php admin/cli/upgrade.php).'
+        );
     } else {
         $r->pass('Moodle', 'Moodle ' . $m->release . ' is on the latest security release for its branch');
     }
@@ -1612,44 +2697,91 @@ function ms_check_version(MS_Report $r, MS_Moodle $m, array $opts, ?MS_DB $db): 
     // Specific 2026 issues that are only exploitable when a component is in use.
     if ($db) {
         $auth = (string) $db->config('auth');
-        $repoGoogle = $db->one("SELECT visible FROM {repository} WHERE type = 'googledocs'");
-        if (ms_release_before($rel, ['5.1.4', '5.0.7', '4.5.11']) && $repoGoogle !== null && (int) $repoGoogle === 1) {
-            $r->add('critical', 'Moodle', 'Google Drive repository is enabled on a version with a known RCE (CVE-2026-7275)', '', 'Upgrade Moodle, or disable the Google Drive repository until you can.');
+        $repogoogle = $db->one("SELECT visible FROM {repository} WHERE type = 'googledocs'");
+        if (ms_release_before($rel, ['5.1.4', '5.0.7', '4.5.11']) && $repogoogle !== null && (int) $repogoogle === 1) {
+            $r->add(
+                'critical',
+                'Moodle',
+                'Google Drive repository is enabled on a version with a known RCE (CVE-2026-7275)',
+                '',
+                'Upgrade Moodle, or disable the Google Drive repository until you can.'
+            );
         }
         if (ms_release_before($rel, ['5.1.4', '5.0.7', '4.5.11']) && preg_match('/(^|,)db(,|$)/', $auth)) {
-            $r->add('high', 'Moodle', 'External database authentication is enabled on a version with SQL injection (CVE-2026-7274)', '', 'Upgrade Moodle.');
+            $r->add(
+                'high',
+                'Moodle',
+                'External database authentication is enabled on a version with SQL injection (CVE-2026-7274)',
+                '',
+                'Upgrade Moodle.'
+            );
         }
         if (ms_release_before($rel, ['5.3.1', '5.2.5', '5.1.9', '4.5.16'])) {
             $enrol = (string) $db->config('enrol_plugins_enabled');
             if (preg_match('/(^|,)database(,|$)/', $enrol)) {
-                $r->add('high', 'Moodle', 'External database enrolment is enabled on a version with SQL injection (MSA-26-0049)', '', 'Upgrade Moodle.');
+                $r->add(
+                    'high',
+                    'Moodle',
+                    'External database enrolment is enabled on a version with SQL injection (MSA-26-0049)',
+                    '',
+                    'Upgrade Moodle.'
+                );
             }
         }
     }
 }
 
+/**
+ * Check config.php for risky settings and code a reader cannot follow.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ */
 function ms_check_config(MS_Report $r, MS_Moodle $m): void {
     MS_CLI::section('config.php hardening');
     $c = $m->cfg;
     if (($c['disableupdateautodeploy'] ?? false) !== true) {
-        $r->add('high', 'Moodle config', 'Plugins can be installed from the web interface', 'Anyone who gets an admin session (stolen cookie, XSS, a rogue admin, or a server bug) can upload a ZIP that is a webshell. This is exactly how "local/moodle_webshell" and similar backdoors are planted.',
-            'Add to config.php:  $CFG->disableupdateautodeploy = true;   Install plugins from the command line instead.');
+        $r->add(
+            'high',
+            'Moodle config',
+            'Plugins can be installed from the web interface',
+            'Anyone who gets an admin session (stolen cookie, XSS, a rogue admin, or a server bug) can upload a ZIP that is a '
+                . 'webshell. This is exactly how "local/moodle_webshell" and similar backdoors are planted.',
+            'Add to config.php:  $CFG->disableupdateautodeploy = true;   Install plugins from the command line instead.'
+        );
     } else {
         $r->pass('Moodle config', 'Web-based plugin installation is disabled');
     }
     if (($c['preventexecpath'] ?? false) !== true) {
-        $r->add('medium', 'Moodle config', 'Admins can change paths to server programs from the web', 'Settings like pathtophp, pathtogs, aspellpath and the TeX filter\'s convert path are run as commands. An attacker with admin access can point them at anything (see CVE-2026-26046).',
-            'Add to config.php:  $CFG->preventexecpath = true;   and set those paths in config.php if you need them.');
+        $r->add(
+            'medium',
+            'Moodle config',
+            'Admins can change paths to server programs from the web',
+            'Settings like pathtophp, pathtogs, aspellpath and the TeX filter\'s convert path are run as commands. An attacker '
+                . 'with admin access can point them at anything (see CVE-2026-26046).',
+            'Add to config.php:  $CFG->preventexecpath = true;   and set those paths in config.php if you need them.'
+        );
     } else {
         $r->pass('Moodle config', 'Executable paths are locked in config.php');
     }
     $perm = $c['directorypermissions'] ?? null;
     if (is_int($perm) && ($perm & 0002)) {
-        $r->add('medium', 'Moodle config', 'New moodledata folders are world-writable (' . sprintf('0%o', $perm) . ')', 'The installer default 02777 lets any local account or other site on the server write into moodledata.',
-            'Set $CFG->directorypermissions = 02770; in config.php (and fix existing folders, see the lock-permissions script).');
+        $r->add(
+            'medium',
+            'Moodle config',
+            'New moodledata folders are world-writable (' . sprintf('0%o', $perm) . ')',
+            'The installer default 02777 lets any local account or other site on the server write into moodledata.',
+            'Set $CFG->directorypermissions = 02770; in config.php (and fix existing folders, see the lock-permissions script).'
+        );
     }
     if (!empty($c['debugdisplay']) || (isset($c['debug']) && (int) $c['debug'] >= 32767)) {
-        $r->add('medium', 'Moodle config', 'Debug output is forced on in config.php', 'Debug messages reveal file paths, SQL and versions to visitors.', 'Remove $CFG->debug / $CFG->debugdisplay from config.php on production.');
+        $r->add(
+            'medium',
+            'Moodle config',
+            'Debug output is forced on in config.php',
+            'Debug messages reveal file paths, SQL and versions to visitors.',
+            'Remove $CFG->debug / $CFG->debugdisplay from config.php on production.'
+        );
     }
     $dr = $m->dataroot();
     if ($dr === '') {
@@ -1657,34 +2789,94 @@ function ms_check_config(MS_Report $r, MS_Moodle $m): void {
     } else {
         $real = realpath($dr) ?: $dr;
         if (ms_starts($real . '/', rtrim($m->webroot, '/') . '/')) {
-            $r->add('critical', 'Files', 'moodledata is inside the web root', $real . ' can be reached from the web. Uploaded files and caches could be downloaded or, with a server bug, executed.',
-                'Move moodledata outside the web root (for example /var/moodledata) and update $CFG->dataroot.');
+            $r->add(
+                'critical',
+                'Files',
+                'moodledata is inside the web root',
+                $real . ' can be reached from the web. Uploaded files and caches could be downloaded or, with a server bug, '
+                    . 'executed.',
+                'Move moodledata outside the web root (for example /var/moodledata) and update $CFG->dataroot.'
+            );
+        } else if (ms_starts($real . '/', rtrim($m->root, '/') . '/') && ms_dataroot_skip($m) === '') {
+            $r->add(
+                'high',
+                'Files',
+                'moodledata is inside the Moodle code folder',
+                $real . ' is inside ' . $m->root . '. Site Shield scans it as code, because a folder that config.php calls '
+                    . 'moodledata must not be hidden from the code scan.',
+                'Move moodledata outside the Moodle folder and update $CFG->dataroot.'
+            );
         }
     }
-    // Things in config.php beyond the normal assignments.
-    $hits = ms_scan_text($m->configText, ['critical', 'high']);
-    foreach ($hits as $h) {
-        $r->add('critical', 'Moodle config', 'config.php contains suspicious code: ' . $h[2], 'Attackers edit config.php because it runs on every page.', 'Compare config.php with your backup and remove anything you did not add.', [$h[3]]);
+    // Config.php is read, never run. Report anything that could make Moodle's real settings differ from what was read.
+    $uncertain = $m->uncertain_keys();
+    if ($uncertain) {
+        $ev = [];
+        foreach ($uncertain as $k => $why) {
+            $ev[] = '$CFG->' . $k . ': ' . $why;
+        }
+        $r->add(
+            'high',
+            'Moodle config',
+            'config.php sets key settings in a way that cannot be read with certainty',
+            'Moodle runs config.php; Site Shield only reads it. A setting assigned twice, inside an if block, or from an '
+                . 'expression can have a different value at run time. Attackers use this to point scans at the wrong folders.',
+            'Set each of these once, as a plain value, at the top level of config.php.',
+            $ev
+        );
     }
-    if (preg_match_all('/(?:require|include)(?:_once)?\s*\(?\s*([^;]+);/', $m->configText, $mm)) {
+    $dyn = array_values(array_diff($m->cfgdynamic, ['it loads another file']));
+    if ($dyn) {
+        $r->add(
+            'high',
+            'Moodle config',
+            'config.php contains code that can change settings at run time',
+            'It uses: ' . implode(', ', $dyn) . '. A normal config.php only assigns plain values.',
+            'Remove this code from config.php, or move it somewhere Site Shield can check.',
+            $dyn
+        );
+    }
+    // Things in config.php beyond the normal assignments.
+    $hits = ms_scan_text($m->configtext, ['critical', 'high']);
+    foreach ($hits as $h) {
+        $r->add(
+            'critical',
+            'Moodle config',
+            'config.php contains suspicious code: ' . $h[2],
+            'Attackers edit config.php because it runs on every page.',
+            'Compare config.php with your backup and remove anything you did not add.',
+            [$h[3]]
+        );
+    }
+    if (preg_match_all('/(?:require|include)(?:_once)?\s*\(?\s*([^;]+);/', $m->configtext, $mm)) {
         foreach ($mm[1] as $inc) {
             if (!preg_match('#lib/setup\.php#', $inc)) {
-                $r->add('medium', 'Moodle config', 'config.php loads another file', 'config.php includes: ' . trim($inc) . '. Make sure you know what this file is.', 'Review the included file for injected code.', [trim($inc)]);
+                $r->add(
+                    'medium',
+                    'Moodle config',
+                    'config.php loads another file',
+                    'config.php includes: ' . trim($inc) . '. Make sure you know what this file is.',
+                    'Review the included file for injected code.',
+                    [trim($inc)]
+                );
             }
         }
     }
-    if (!empty($c['sslproxy']) && empty($c['reverseproxy'])) {
-        // fine
-    }
 }
 
+/**
+ * Check who owns and can write the Moodle code and moodledata.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ */
 function ms_check_permissions(MS_Report $r, MS_Moodle $m): void {
     MS_CLI::section('File permissions');
     $webuser = ms_web_user($m);
     $pw = function_exists('posix_getpwnam') ? @posix_getpwnam($webuser) : false;
     $wuid = $pw ? $pw['uid'] : -1;
     $wgid = $pw ? $pw['gid'] : -1;
-    $dr = realpath($m->dataroot()) ?: '';
+    $dr = ms_dataroot_skip($m);
     $total = 0;
     $writable = 0;
     $worldw = 0;
@@ -1711,38 +2903,73 @@ function ms_check_permissions(MS_Report $r, MS_Moodle $m): void {
     $r->meta['code_files'] = $total;
     if ($writable > 0) {
         $pct = $total ? round($writable * 100 / $total) : 0;
-        $r->add('high', 'Files', 'The web server can change Moodle\'s code (' . $writable . ' of ' . $total . ' files, ' . $pct . '%)',
-            'User "' . $webuser . '" can write to the code. A single webshell or PHP bug then becomes a permanent backdoor in core files, and survives "cleaning" the database.',
-            'Make the code owned by root and read-only for "' . $webuser . '". Run the lock-permissions script from "site-shield harden", and its unlock script only while upgrading.', $examples);
+        $r->add(
+            'high',
+            'Files',
+            'The web server can change Moodle\'s code (' . $writable . ' of ' . $total . ' files, ' . $pct . '%)',
+            'User "' . $webuser . '" can write to the code. A single webshell or PHP bug then becomes a permanent backdoor in core '
+                . 'files, and survives "cleaning" the database.',
+            'Make the code owned by root and read-only for "' . $webuser . '". Run the lock-permissions script from "site-shield '
+                . 'harden", and its unlock script only while upgrading.',
+            $examples
+        );
     } else {
         $r->pass('Files', 'Moodle code is read-only for the web server');
     }
     if ($worldw > 0) {
-        $r->add('medium', 'Files', $worldw . ' code files or folders are world-writable', '', 'chmod o-w on the Moodle code (the lock-permissions script does this).');
+        $r->add(
+            'medium',
+            'Files',
+            $worldw . ' code files or folders are world-writable',
+            '',
+            'chmod o-w on the Moodle code (the lock-permissions script does this).'
+        );
     }
     $cfgf = $m->root . '/config.php';
     $st = @stat($cfgf);
     if ($st) {
         if ($st['mode'] & 0004) {
-            $r->add('medium', 'Files', 'config.php is readable by every user on the server', 'It holds the database password.', 'chown root:' . $webuser . ' config.php && chmod 640 config.php');
+            $r->add(
+                'medium',
+                'Files',
+                'config.php is readable by every user on the server',
+                'It holds the database password.',
+                'chown root:' . $webuser . ' config.php && chmod 640 config.php'
+            );
         }
         if (($st['uid'] === $wuid && ($st['mode'] & 0200)) || ($st['mode'] & 0002)) {
-            $r->add('high', 'Files', 'The web server can rewrite config.php', 'config.php runs on every request, so whoever can write it owns the site.', 'chown root:' . $webuser . ' config.php && chmod 640 config.php');
+            $r->add(
+                'high',
+                'Files',
+                'The web server can rewrite config.php',
+                'config.php runs on every request, so whoever can write it owns the site.',
+                'chown root:' . $webuser . ' config.php && chmod 640 config.php'
+            );
         }
     }
     if ($dr && is_dir($dr)) {
         $st = stat($dr);
         if ($st['mode'] & 0007) {
-            $r->add('medium', 'Files', 'moodledata is open to other users on the server (' . sprintf('%o', $st['mode'] & 0777) . ')', '', 'chmod -R o-rwx ' . $dr);
+            $r->add(
+                'medium',
+                'Files',
+                'moodledata is open to other users on the server (' . sprintf('%o', $st['mode'] & 0777) . ')',
+                '',
+                'chmod -R o-rwx ' . $dr
+            );
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Code scanning helpers
-// ---------------------------------------------------------------------------
+// Code scanning helpers.
 
-/** Scan text with signatures. Returns list of [id, severity, description, snippet]. */
+/**
+ * Scan text with signatures. Returns list of [id, severity, description, snippet].
+ *
+ * @param string $txt
+ * @param array $levels
+ * @return array
+ */
 function ms_scan_text(string $txt, array $levels): array {
     static $sigs = null;
     if ($sigs === null) {
@@ -1756,7 +2983,14 @@ function ms_scan_text(string $txt, array $levels): array {
         if (!in_array($sev, $levels, true)) {
             continue;
         }
-        if (@preg_match($re, $txt, $mm, PREG_OFFSET_CAPTURE)) {
+        $res = @preg_match($re, $txt, $mm, PREG_OFFSET_CAPTURE);
+        if ($res === false) {
+            // A regex engine limit was hit: say so, rather than calling the file clean.
+            $hits[] = ['scan-error', in_array('high', $levels, true) ? 'high' : $levels[0],
+                'Could not be scanned completely (' . preg_last_error_msg() . ' for check ' . $id . ')', ''];
+            continue;
+        }
+        if ($res) {
             $off = $mm[0][1];
             $line = substr_count(substr($txt, 0, $off), "\n") + 1;
             $snip = trim(preg_replace('/\s+/', ' ', substr($txt, max(0, $off - 20), 140)));
@@ -1766,10 +3000,21 @@ function ms_scan_text(string $txt, array $levels): array {
     return $hits;
 }
 
+/**
+ * Scan one file with signatures.
+ *
+ * @param string $f
+ * @param array $levels
+ * @param int $max
+ * @return array
+ */
 function ms_scan_file(string $f, array $levels, int $max = 8388608): array {
     static $self = null;
     if ($self === null) {
         $self = (string) @sha1_file(__FILE__);
+    }
+    if (is_link($f) || !is_file($f)) {
+        return []; // Links are reported where they are found, never followed.
     }
     $size = @filesize($f);
     // The scanner's own file holds the signatures it looks for; skip it only if it is byte-identical.
@@ -1779,10 +3024,15 @@ function ms_scan_file(string $f, array $levels, int $max = 8388608): array {
     if ($size === false || $size > $max) {
         return [];
     }
-    return ms_scan_text((string) @file_get_contents($f), $levels);
+    return ms_scan_text(ms_read($f, $max), $levels);
 }
 
-/** Worst severity in a list of hits. */
+/**
+ * Worst severity in a list of hits.
+ *
+ * @param array $hits
+ * @return string
+ */
 function ms_worst(array $hits): string {
     $w = 'info';
     foreach ($hits as $h) {
@@ -1793,9 +3043,7 @@ function ms_worst(array $hits): string {
     return $w;
 }
 
-// ---------------------------------------------------------------------------
-// moodledata
-// ---------------------------------------------------------------------------
+// Moodledata checks.
 
 /**
  * PHP files that Moodle itself writes into moodledata (caches, compiled templates, language packs).
@@ -1830,6 +3078,13 @@ function ms_is_moodledata_generated(string $rel): bool {
     return false;
 }
 
+/**
+ * Look for PHP and other planted files in moodledata.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param array $opts
+ */
 function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
     MS_CLI::section('moodledata');
     $dr = realpath($m->dataroot());
@@ -1845,10 +3100,16 @@ function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
     }
     $bad = [];
     $elf = [];
+    $links = [];
     $count = 0;
     foreach (ms_walk($dr, $skip) as $f) {
         $count++;
         $rel = ms_rel($f, $dr);
+        if (is_link($f)) {
+            // Moodle never creates links in moodledata. A link to a root-only file is a way to make a root scan read it.
+            $links[] = $rel . ' -> ' . (string) @readlink($f);
+            continue;
+        }
         $isfiledir = ms_starts($rel, 'filedir/') || ms_starts($rel, 'trashdir/');
         if (!$isfiledir && !is_link($f) && ms_head($f, 4) === "\x7fELF") {
             $elf[] = $rel;
@@ -1875,21 +3136,58 @@ function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
                 break;
             }
         }
-        $txt = (string) @file_get_contents($f, false, null, 0, 4194304);
+        $txt = ms_read($f, 4194304);
         if ($ok) {
             $hits = ms_scan_text($txt, ['critical', 'high', 'medium']);
             // Structure checks for files Moodle includes and runs.
-            if (preg_match('#^lang/#', $rel) && preg_match('/\b(?:eval|assert|system|exec|passthru|shell_exec|popen|proc_open|file_put_contents|fopen|include|require|curl_exec|base64_decode)\s*\(/i', $txt, $mm)) {
-                $hits[] = ['lang-code', 'critical', 'Language pack file contains code (' . $mm[0] . '); language files should only hold strings', ''];
+            if (
+                preg_match('#^lang/#', $rel) && preg_match(
+                    // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+                    '/\b(?:eval|assert|system|exec|passthru|shell_exec|popen|proc_open|file_put_contents|fopen|include|require|curl_exec|base64_decode)\s*\(/i',
+                    $txt,
+                    $mm
+                )
+            ) {
+                $hits[] = [
+                    'lang-code',
+                    'critical',
+                    'Language pack file contains code (' . $mm[0] . '); language files should only hold strings',
+                    '',
+                ];
             }
-            if (ms_contains($rel, '__Mustache_') && !preg_match('/^<\?php\s+class __Mustache_[0-9a-f]{32} extends \\\\?Mustache[\\\\_]Template\b/', $txt)) {
-                $hits[] = ['mustache', 'critical', 'Compiled template cache file does not look like a Moodle template (possible planted code)', ''];
+            if (
+                ms_contains($rel, '__Mustache_') && !preg_match(
+                    '/^<\?php\s+class __Mustache_[0-9a-f]{32} extends \\\\?Mustache[\\\\_]Template\b/',
+                    $txt
+                )
+            ) {
+                $hits[] = [
+                    'mustache',
+                    'critical',
+                    'Compiled template cache file does not look like a Moodle template (possible planted code)',
+                    '',
+                ];
             }
             if (ms_ends($rel, 'hookcallbacks.php') && ($txt === '' || $txt[0] !== '{')) {
-                $hits[] = ['hookcache', 'critical', 'Hook cache file should be JSON but contains something else (possible planted code)', ''];
+                $hits[] = [
+                    'hookcache',
+                    'critical',
+                    'Hook cache file should be JSON but contains something else (possible planted code)',
+                    '',
+                ];
             }
-            if (ms_ends($rel, 'CompiledContainer.php') && !preg_match('/^<\?php\s+\/\*\*\s+\* This class has been auto-generated by PHP-DI\./', $txt)) {
-                $hits[] = ['dicache', 'critical', 'Compiled container cache does not look like Moodle\'s own (possible planted code)', ''];
+            if (
+                ms_ends($rel, 'CompiledContainer.php') && !preg_match(
+                    '/^<\?php\s+\/\*\*\s+\* This class has been auto-generated by PHP-DI\./',
+                    $txt
+                )
+            ) {
+                $hits[] = [
+                    'dicache',
+                    'critical',
+                    'Compiled container cache does not look like Moodle\'s own (possible planted code)',
+                    '',
+                ];
             }
             if (preg_match('#\.htaccess$#', $rel) && !preg_match('/^\s*deny from all/i', $txt)) {
                 $hits[] = ['htaccess', 'high', '.htaccess in moodledata was changed from Moodle\'s "deny from all"', ''];
@@ -1900,28 +3198,63 @@ function ms_check_moodledata(MS_Report $r, MS_Moodle $m, array $opts): void {
             continue;
         }
         $hits = ms_scan_text($txt, ['critical', 'high', 'medium']);
-        $bad[] = [$hits ? 'critical' : 'high', $rel, $hits ?: [['php-in-data', 'high', 'Executable file type stored in moodledata', '']]];
+        $bad[] = [
+            $hits ? 'critical' : 'high',
+            $rel,
+            $hits ?: [['php-in-data', 'high', 'Executable file type stored in moodledata', '']],
+        ];
     }
     foreach ($bad as [$sev, $rel, $hits]) {
         $ev = array_map(function ($h) {
             return $h[2] . ($h[3] ? ' — ' . $h[3] : '');
         }, $hits);
-        $r->add($sev, 'moodledata', 'Suspicious file in moodledata: ' . $rel, 'Moodle never stores runnable PHP here (except its own caches and language packs). Attackers hide webshells and loaders in moodledata because people only clean the code folder.',
-            'Inspect the file. If you did not expect it, the site is compromised: keep a copy, remove it, and look for how it was written.', $ev);
+        $r->add(
+            $sev,
+            'moodledata',
+            'Suspicious file in moodledata: ' . $rel,
+            'Moodle never stores runnable PHP here (except its own caches and language packs). Attackers hide webshells and '
+                . 'loaders in moodledata because people only clean the code folder.',
+            'Inspect the file. If you did not expect it, the site is compromised: keep a copy, remove it, and look for how it was '
+                . 'written.',
+            $ev
+        );
     }
     if ($elf) {
-        $r->add('critical', 'moodledata', 'Program files (ELF) stored in moodledata', 'Backdoor binaries such as Global Socket\'s "defunct" are hidden in writable data folders.', 'Keep a copy, remove them and investigate.', array_slice($elf, 0, 30));
+        $r->add(
+            'critical',
+            'moodledata',
+            'Program files (ELF) stored in moodledata',
+            'Backdoor binaries such as Global Socket\'s "defunct" are hidden in writable data folders.',
+            'Keep a copy, remove them and investigate.',
+            array_slice($elf, 0, 30)
+        );
+    }
+    if ($links) {
+        $r->add(
+            'medium',
+            'moodledata',
+            count($links) . ' symbolic link(s) in moodledata',
+            'Moodle does not create links here. Links can point a scan, a backup or the web server at files outside moodledata.',
+            'Check where each link points and remove the ones you did not create.',
+            array_slice($links, 0, 30)
+        );
     }
     $r->meta['moodledata_files_checked'] = $count;
-    if (!$bad && !$elf) {
+    if (!$bad && !$elf && !$links) {
         $r->pass('moodledata', 'No runnable files hidden in moodledata' . ($deep ? ' (including uploaded files)' : ''));
     }
 }
 
-// ---------------------------------------------------------------------------
-// Database checks
-// ---------------------------------------------------------------------------
+// Database checks.
 
+/**
+ * Check administrators, tokens and risky settings in the database.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param MS_DB $db
+ * @param array $opts
+ */
 function ms_check_db(MS_Report $r, MS_Moodle $m, MS_DB $db, array $opts): void {
     MS_CLI::section('Moodle settings and accounts (database, read-only)');
     $days = (int) ($opts['days'] ?? 30);
@@ -1931,25 +3264,48 @@ function ms_check_db(MS_Report $r, MS_Moodle $m, MS_DB $db, array $opts): void {
     $ids = array_filter(array_map('intval', explode(',', (string) $db->config('siteadmins'))));
     if ($ids) {
         $in = implode(',', $ids);
-        $admins = $db->all("SELECT id, username, email, auth, suspended, deleted, timecreated, lastlogin, lastip FROM {user} WHERE id IN ($in)");
+        $admins = $db->all(
+            "SELECT id, username, auth, suspended, deleted, timecreated, lastlogin, lastip FROM {user} WHERE id IN ($in)"
+        );
         $list = [];
         $new = [];
         foreach ($admins as $a) {
-            $list[] = $a['username'] . ' (auth=' . $a['auth'] . ', last login ' . ($a['lastlogin'] ? date('Y-m-d', (int) $a['lastlogin']) . ' from ' . $a['lastip'] : 'never');
+            $r->user((int) $a['id'], (string) $a['username'], (string) $a['lastip']);
+            $list[] = $a['username'] . ' (auth=' . $a['auth'] . ', last login ' . (
+                $a['lastlogin'] ? date('Y-m-d', (int) $a['lastlogin']) . ' from ' . $a['lastip'] : 'never'
+            );
             if ((int) $a['timecreated'] > $since) {
                 $new[] = $a['username'] . ' created ' . date('Y-m-d H:i', (int) $a['timecreated']);
             }
         }
         $r->meta['site_admins'] = $list;
         if ($new) {
-            $r->add('high', 'Accounts', 'New site administrator(s) in the last ' . $days . ' days', 'Attackers add an admin account so they can return after a webshell is removed.', 'Confirm each one. Remove any you do not recognise and check what they changed (Site admin > Reports > Logs).', $new);
+            $r->add(
+                'high',
+                'Accounts',
+                'New site administrator(s) in the last ' . $days . ' days',
+                'Attackers add an admin account so they can return after a webshell is removed.',
+                'Confirm each one. Remove any you do not recognise and check what they changed (Site admin > Reports > Logs).',
+                $new
+            );
         }
         if (count($admins) > 3) {
-            $r->add('low', 'Accounts', count($admins) . ' site administrators', 'Every admin is a way in. Keep the list short.', 'Review Site administration > Users > Permissions > Site administrators.', $list);
+            $r->add(
+                'low',
+                'Accounts',
+                count($admins) . ' site administrators',
+                'Every admin is a way in. Keep the list short.',
+                'Review Site administration > Users > Permissions > Site administrators.',
+                $list
+            );
         }
     }
     // Recently installed plugins (from Moodle's own upgrade log).
-    $inst = $db->all("SELECT plugin, version, timemodified FROM {upgrade_log} WHERE info = 'Plugin installed' AND timemodified > ? ORDER BY timemodified DESC", [$since]);
+    $inst = $db->all(
+        "SELECT plugin, version, timemodified FROM {upgrade_log} WHERE info = 'Plugin installed' AND timemodified > ? ORDER BY "
+            . "timemodified DESC",
+        [$since]
+    );
     $coreinst = (int) $db->one("SELECT MIN(timemodified) FROM {upgrade_log} WHERE info = 'Core installed'");
     $inst = array_filter($inst, function ($x) use ($coreinst) {
         return (int) $x['timemodified'] > $coreinst + 3600;
@@ -1958,7 +3314,14 @@ function ms_check_db(MS_Report $r, MS_Moodle $m, MS_DB $db, array $opts): void {
         $ev = array_map(function ($x) {
             return $x['plugin'] . ' ' . $x['version'] . ' installed ' . date('Y-m-d H:i', (int) $x['timemodified']);
         }, $inst);
-        $r->add('medium', 'Plugins', count($ev) . ' plugin(s) installed in the last ' . $days . ' days', 'Check that you installed each of these.', 'Uninstall anything unknown and treat it as a compromise.', $ev);
+        $r->add(
+            'medium',
+            'Plugins',
+            count($ev) . ' plugin(s) installed in the last ' . $days . ' days',
+            'Check that you installed each of these.',
+            'Uninstall anything unknown and treat it as a compromise.',
+            $ev
+        );
     }
 
     // Program paths that Moodle runs (CVE-2026-26046 and friends).
@@ -1969,15 +3332,31 @@ function ms_check_db(MS_Report $r, MS_Moodle $m, MS_DB $db, array $opts): void {
             $paths[$k] = (string) $v;
         }
     }
-    foreach ($db->all("SELECT plugin, name, value FROM {config_plugins} WHERE (plugin = 'filter_tex' AND name LIKE 'path%') OR (plugin = 'antivirus_clamav' AND name = 'pathtoclam') OR (plugin = 'assignfeedback_editpdf' AND name = 'gspath') OR (plugin = 'fileconverter_unoconv' AND name = 'pathtounoconv')") as $row) {
+    foreach (
+        $db->all("SELECT plugin, name, value FROM {config_plugins} WHERE (plugin = 'filter_tex' AND name LIKE 'path%') OR (plugin "
+            . "= 'antivirus_clamav' AND name = 'pathtoclam') OR (plugin = 'assignfeedback_editpdf' AND name = 'gspath') OR (plugin "
+                . "= "
+            . "'fileconverter_unoconv' AND name = 'pathtounoconv')") as $row
+    ) {
         if ($row['value'] !== '') {
             $paths[$row['plugin'] . '/' . $row['name']] = $row['value'];
         }
     }
     foreach ($paths as $k => $v) {
-        if (preg_match('/[;&|`$<>(){}\n\\\\]|\s-/', $v) || preg_match('#^(/tmp|/dev/shm|/var/tmp)#', $v) || ($m->dataroot() && ms_starts($v, $m->dataroot()))) {
-            $r->add('critical', 'Moodle settings', 'Program path setting looks tampered: ' . $k, $k . ' = "' . $v . '". Moodle runs this as a command, so shell symbols or a path in a temp/data folder means an attacker can run code (this is how CVE-2026-26046 is abused).',
-                'Reset it to the real program path, set $CFG->preventexecpath = true, and investigate admin activity.', [$k . ' = ' . $v]);
+        if (
+            preg_match('/[;&|\x60$<>(){}\n\\\\]|\s-/', $v) || preg_match('#^(/tmp|/dev/shm|/var/tmp)#', $v) || (
+                $m->dataroot() && ms_starts($v, $m->dataroot())
+            )
+        ) {
+            $r->add(
+                'critical',
+                'Moodle settings',
+                'Program path setting looks tampered: ' . $k,
+                $k . ' = "' . $v . '". Moodle runs this as a command, so shell symbols or a path in a temp/data folder means an '
+                    . 'attacker can run code (this is how CVE-2026-26046 is abused).',
+                'Reset it to the real program path, set $CFG->preventexecpath = true, and investigate admin activity.',
+                [$k . ' = ' . $v]
+            );
         }
     }
 
@@ -1985,102 +3364,232 @@ function ms_check_db(MS_Report $r, MS_Moodle $m, MS_DB $db, array $opts): void {
     $tex = $db->one("SELECT active FROM {filter_active} WHERE filter = 'tex' AND contextid = 1");
     if ($tex !== null && (int) $tex === 1) {
         $conv = $paths['filter_tex/pathconvert'] ?? '';
-        $r->add($conv ? 'medium' : 'low', 'Moodle settings', 'TeX notation filter is enabled' . ($conv ? ' with ImageMagick' : ''), 'CVE-2026-26046: TeX filter settings reach ImageMagick on the command line, giving admin-to-server code execution.',
-            'Turn the filter off if you do not use it, or use MathJax instead. Set $CFG->preventexecpath = true.');
+        $r->add(
+            $conv ? 'medium' : 'low',
+            'Moodle settings',
+            'TeX notation filter is enabled' . ($conv ? ' with ImageMagick' : ''),
+            'CVE-2026-26046: TeX filter settings reach ImageMagick on the command line, giving admin-to-server code execution.',
+            'Turn the filter off if you do not use it, or use MathJax instead. Set $CFG->preventexecpath = true.'
+        );
     }
 
     // Who can restore course backups (CVE-2026-26045: crafted .mbz restore leads to code execution).
-    $caps = $db->all("SELECT DISTINCT r.shortname FROM {role_capabilities} rc JOIN {role} r ON r.id = rc.roleid WHERE rc.capability IN ('moodle/restore:restorecourse','moodle/restore:uploadfile','moodle/restore:restoreactivity') AND rc.permission = 1 AND rc.contextid = 1");
+    $caps = $db->all(
+        "SELECT DISTINCT r.shortname FROM {role_capabilities} rc JOIN {role} r ON r.id = rc.roleid WHERE rc.capability IN "
+            . "('moodle/restore:restorecourse','moodle/restore:uploadfile','moodle/restore:restoreactivity') AND rc.permission = 1 "
+                . "AND "
+            . "rc.contextid = 1"
+    );
     $roles = array_column($caps, 'shortname');
     if ($roles) {
         $in = implode(',', array_fill(0, count($roles), '?'));
-        $users = (int) $db->one("SELECT COUNT(DISTINCT ra.userid) FROM {role_assignments} ra JOIN {role} r ON r.id = ra.roleid WHERE r.shortname IN ($in)", $roles);
+        $users = (int) $db->one(
+            // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+            "SELECT COUNT(DISTINCT ra.userid) FROM {role_assignments} ra JOIN {role} r ON r.id = ra.roleid WHERE r.shortname IN ($in)",
+            $roles
+        );
         $sev = $users > 25 ? 'medium' : 'low';
-        if ($users > 0) $r->add($sev, 'Moodle settings', $users . ' user(s) can restore course backups', 'Roles allowed: ' . implode(', ', $roles) . '. CVE-2026-26045: a crafted .mbz backup restored by such a user can run code on the server. One phished teacher account is enough.',
-            'Install Moodle\'s fix as soon as it is out. Until then, consider removing moodle/restore:uploadfile and moodle/restore:restorecourse from the teacher role and letting managers restore.');
+        if ($users > 0) {
+            $r->add(
+                $sev,
+                'Moodle settings',
+                $users . ' user(s) can restore course backups',
+                'Roles allowed: ' . implode(', ', $roles) . '. CVE-2026-26045: a crafted .mbz backup restored by such a user can '
+                    . 'run code on the server. One phished teacher account is enough.',
+                'Install Moodle\'s fix as soon as it is out. Until then, consider removing moodle/restore:uploadfile and '
+                    . 'moodle/restore:restorecourse from the teacher role and letting managers restore.'
+            );
+        }
     }
 
     // Web service tokens that give admin-level API access.
     if ((int) $db->config('enablewebservices') === 1 && $ids) {
         $in = implode(',', $ids);
-        $tok = $db->all("SELECT t.id, u.username, t.iprestriction, t.validuntil, t.timecreated, t.lastaccess FROM {external_tokens} t JOIN {user} u ON u.id = t.userid WHERE t.userid IN ($in) AND t.tokentype = 0");
+        $tok = $db->all(
+            // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+            "SELECT t.id, u.id AS userid, u.username, t.iprestriction, t.validuntil, t.timecreated, t.lastaccess FROM {external_tokens} t JOIN {user} u ON u.id = t.userid WHERE t.userid IN ($in) AND t.tokentype = 0"
+        );
         $ev = [];
         foreach ($tok as $t) {
-            $ev[] = 'token ' . $t['id'] . ' for ' . $t['username'] . ', created ' . date('Y-m-d', (int) $t['timecreated']) . ', IP limit: ' . ($t['iprestriction'] ?: 'none') . ', expires: ' . ((int) $t['validuntil'] ? date('Y-m-d', (int) $t['validuntil']) : 'never');
+            $r->user((int) $t['userid'], (string) $t['username']);
+            $ev[] = 'token ' . $t['id'] . ' for ' . $t['username'] . ', created ' . date(
+                'Y-m-d',
+                (int) $t['timecreated']
+            ) . ', IP limit: ' . ($t['iprestriction'] ?: 'none') . ', expires: ' . (
+                (int) $t['validuntil'] ? date('Y-m-d', (int) $t['validuntil']) : 'never'
+            );
         }
         if ($ev) {
-            $r->add('high', 'Accounts', count($ev) . ' web service token(s) belong to site administrators', 'A leaked admin token gives full API access without 2FA.', 'Delete tokens you do not need, give the rest a dedicated non-admin user, an IP restriction and an expiry date.', $ev);
+            $r->add(
+                'high',
+                'Accounts',
+                count($ev) . ' web service token(s) belong to site administrators',
+                'A leaked admin token gives full API access without 2FA.',
+                'Delete tokens you do not need, give the rest a dedicated non-admin user, an IP restriction and an expiry date.',
+                $ev
+            );
         }
     }
 
     // Login protection (credential stuffing hit Moodle sites worldwide in 2025).
     if ((int) $db->config('lockoutthreshold') === 0) {
-        $r->add('low', 'Moodle settings', 'Account lockout is off', 'Credential-stuffing botnets hit Moodle login pages worldwide in 2025.', 'Set Site admin > Security > Site security settings > Account lockout threshold (e.g. 10).');
+        $r->add(
+            'low',
+            'Moodle settings',
+            'Account lockout is off',
+            'Credential-stuffing botnets hit Moodle login pages worldwide in 2025.',
+            'Set Site admin > Security > Site security settings > Account lockout threshold (e.g. 10).'
+        );
     }
     $mfa = $db->config('enabled', 'tool_mfa');
     if ((int) $mfa !== 1) {
-        $r->add('medium', 'Accounts', 'Multi-factor authentication (tool_mfa) is not enabled', '', 'Enable MFA at least for administrators and managers.');
+        $r->add(
+            'medium',
+            'Accounts',
+            'Multi-factor authentication (tool_mfa) is not enabled',
+            '',
+            'Enable MFA at least for administrators and managers.'
+        );
     }
     if ((int) $db->config('cronclionly') !== 1) {
         $r->add('low', 'Moodle settings', 'Cron can be started from the web', '', 'Enable "Cron execution via command line only".');
     }
     $dbg = (int) $db->config('debug');
     if ($dbg >= 32767 && (int) $db->config('debugdisplay') === 1) {
-        $r->add('medium', 'Moodle settings', 'Developer debug messages are shown to visitors', 'Error output reveals paths and SQL to attackers.', 'Site admin > Development > Debugging: set to "None" or turn off "Display debug messages".');
+        $r->add(
+            'medium',
+            'Moodle settings',
+            'Developer debug messages are shown to visitors',
+            'Error output reveals paths and SQL to attackers.',
+            'Site admin > Development > Debugging: set to "None" or turn off "Display debug messages".'
+        );
     }
     $av = (string) $db->config('antiviruses');
     if ($av === '') {
-        $r->add('low', 'Moodle settings', 'No antivirus scans uploaded files', 'ClamAV can stop known webshells and malware in uploads.', 'Install ClamAV and enable the ClamAV antivirus plugin.');
+        $r->add(
+            'low',
+            'Moodle settings',
+            'No antivirus scans uploaded files',
+            'ClamAV can stop known webshells and malware in uploads.',
+            'Install ClamAV and enable the ClamAV antivirus plugin.'
+        );
     }
     $r->pass('Moodle settings', 'Database checks completed (' . count($ids) . ' site admins)');
 }
 
-// ---------------------------------------------------------------------------
-// Extra Moodle and server checks
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
-/** Accounts, roles, authentication and session settings that open a way in. */
+// Extra Moodle and server checks.
+
+/**
+ * Accounts, roles, authentication and session settings that open a way in.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param MS_DB $db
+ */
 function ms_check_moodle_access(MS_Report $r, MS_Moodle $m, MS_DB $db): void {
     MS_CLI::section('Authentication, roles and sessions');
     $auths = array_filter(array_map('trim', explode(',', (string) $db->config('auth'))));
     if (in_array('none', $auths, true)) {
-        $r->add('critical', 'Accounts', 'The "No authentication" plugin is enabled',
+        $r->add(
+            'critical',
+            'Accounts',
+            'The "No authentication" plugin is enabled',
             'Anyone can create an account and sign in with any password. It exists only for testing.',
-            'Site admin > Plugins > Authentication > Manage authentication: disable "No authentication".');
+            'Site admin > Plugins > Authentication > Manage authentication: disable "No authentication".'
+        );
     }
-    $known = ['manual', 'nologin', 'email', 'oauth2', 'saml2', 'ldap', 'cas', 'db', 'lti', 'mnet', 'shibboleth', 'webservice', 'none'];
+    $known = [
+        'manual',
+        'nologin',
+        'email',
+        'oauth2',
+        'saml2',
+        'ldap',
+        'cas',
+        'db',
+        'lti',
+        'mnet',
+        'shibboleth',
+        'webservice',
+        'none',
+    ];
     $odd = array_diff($auths, $known);
     if ($odd) {
-        $r->add('medium', 'Accounts', 'Uncommon authentication plugin(s) enabled: ' . implode(', ', $odd),
+        $r->add(
+            'medium',
+            'Accounts',
+            'Uncommon authentication plugin(s) enabled: ' . implode(', ', $odd),
             'An authentication plugin decides who gets in. A rogue one is a perfect backdoor.',
-            'Confirm you installed and configured each one.', array_values($odd));
+            'Confirm you installed and configured each one.',
+            array_values($odd)
+        );
     }
     $register = (string) $db->config('registerauth');
     if ($register !== '') {
         $captcha = (string) $db->config('recaptchapublickey') !== '';
-        $r->add($captcha ? 'low' : 'medium', 'Accounts', 'Anyone can create an account (self-registration: ' . $register . ')',
-            $captcha ? 'Self-registration is on, with reCAPTCHA.' : 'Self-registration is on without reCAPTCHA, so bots can create accounts.',
-            'Turn off self-registration if you do not need it, or add reCAPTCHA and an allowed e-mail domain list.');
+        $r->add(
+            $captcha ? 'low' : 'medium',
+            'Accounts',
+            'Anyone can create an account (self-registration: ' . $register . ')',
+            $captcha ? 'Self-registration is on, with reCAPTCHA.' : 'Self-registration is on without reCAPTCHA, so bots can create '
+                . 'accounts.',
+            'Turn off self-registration if you do not need it, or add reCAPTCHA and an allowed e-mail domain list.'
+        );
     }
     if ((int) $db->config('autologinguests') === 1) {
-        $r->add('low', 'Accounts', 'Visitors are signed in as guest automatically', '', 'Turn off "Auto-login guests" unless you need it.');
+        $r->add(
+            'low',
+            'Accounts',
+            'Visitors are signed in as guest automatically',
+            '',
+            'Turn off "Auto-login guests" unless you need it.'
+        );
     }
     $www = (string) ($m->cfg['wwwroot'] ?? '');
     if (ms_starts($www, 'https://')) {
         $secure = $m->cfg['cookiesecure'] ?? $db->config('cookiesecure');
         if ((string) $secure === '0') {
-            $r->add('medium', 'Sessions', 'Session cookies can be sent without HTTPS',
+            $r->add(
+                'medium',
+                'Sessions',
+                'Session cookies can be sent without HTTPS',
                 'A session cookie sent over plain HTTP can be stolen and replayed: no password or 2FA needed.',
-                'Turn on "Secure cookies only" (cookiesecure).');
+                'Turn on "Secure cookies only" (cookiesecure).'
+            );
         }
     }
     if ((string) ($m->cfg['cookiehttponly'] ?? $db->config('cookiehttponly')) === '0') {
-        $r->add('medium', 'Sessions', 'Session cookies can be read by JavaScript',
-            'Any cross-site scripting bug then becomes a full session takeover.', 'Turn on "Only HTTP cookies" (cookiehttponly).');
+        $r->add(
+            'medium',
+            'Sessions',
+            'Session cookies can be read by JavaScript',
+            'Any cross-site scripting bug then becomes a full session takeover.',
+            'Turn on "Only HTTP cookies" (cookiehttponly).'
+        );
     }
     if ((int) $db->config('allowframembedding') === 1) {
-        $r->add('low', 'Sessions', 'The site can be embedded in other websites', 'Framing allows clickjacking of admin pages.',
-            'Turn off "Allow frame embedding" unless an LMS integration needs it.');
+        $r->add(
+            'low',
+            'Sessions',
+            'The site can be embedded in other websites',
+            'Framing allows clickjacking of admin pages.',
+            'Turn off "Allow frame embedding" unless an LMS integration needs it.'
+        );
     }
     // Dangerous capabilities given to everyday roles.
     $risky = ['moodle/site:config', 'moodle/role:assign', 'moodle/role:manage', 'moodle/role:override', 'moodle/user:loginas',
@@ -2091,48 +3600,77 @@ function ms_check_moodle_access(MS_Report $r, MS_Moodle $m, MS_DB $db): void {
         WHERE rc.permission = 1 AND rc.contextid = 1 AND rc.capability IN ($marks)
         AND r.archetype IN ('user', 'guest', 'frontpage', 'student')", $risky);
     if ($rows) {
-        $r->add('critical', 'Accounts', 'Everyday roles hold admin-level permissions',
+        $r->add(
+            'critical',
+            'Accounts',
+            'Everyday roles hold admin-level permissions',
             'Every signed-in user, guest or student gets these. Attackers grant them to keep control without an admin account.',
             'Site admin > Users > Permissions > Define roles: remove these permissions from the roles listed.',
             array_map(function ($x) {
                 return $x['shortname'] . ': ' . $x['capability'];
-            }, $rows));
+            },
+            $rows)
+        );
     }
     $loginas = $db->all("SELECT r.shortname FROM {role_capabilities} rc JOIN {role} r ON r.id = rc.roleid
         WHERE rc.permission = 1 AND rc.capability = 'moodle/user:loginas' AND rc.contextid = 1 AND r.archetype <> 'manager'");
     if ($loginas) {
-        $r->add('medium', 'Accounts', 'Roles other than manager can log in as other users',
-            '"Log in as" skips the other person\'s password and 2FA.', 'Limit moodle/user:loginas to roles that truly need it.',
-            array_column($loginas, 'shortname'));
+        $r->add(
+            'medium',
+            'Accounts',
+            'Roles other than manager can log in as other users',
+            '"Log in as" skips the other person\'s password and 2FA.',
+            'Limit moodle/user:loginas to roles that truly need it.',
+            array_column($loginas, 'shortname')
+        );
     }
     // Web services: tokens that never expire and tokens unused for months.
     if ((int) $db->config('enablewebservices') === 1) {
         $never = (int) ($db->one("SELECT COUNT(1) AS n FROM {external_tokens} WHERE validuntil = 0 AND tokentype = 0")['n'] ?? 0);
-        $stale = (int) ($db->one('SELECT COUNT(1) AS n FROM {external_tokens} WHERE tokentype = 0 AND (lastaccess IS NULL OR lastaccess < ?)',
-            [time() - 180 * 86400])['n'] ?? 0);
+        $stale = (int) ($db->one(
+            'SELECT COUNT(1) AS n FROM {external_tokens} WHERE tokentype = 0 AND (lastaccess IS NULL OR lastaccess < ?)',
+            [time() - 180 * 86400]
+        )['n'] ?? 0);
         if ($never > 0 || $stale > 0) {
-            $r->add('medium', 'Accounts', 'Web service tokens without expiry or unused for 6 months',
+            $r->add(
+                'medium',
+                'Accounts',
+                'Web service tokens without expiry or unused for 6 months',
                 $never . ' never expire, ' . $stale . ' have not been used in 6 months. Tokens skip 2FA.',
-                'Site admin > Server > Web services > Manage tokens: delete unused tokens, give the rest an expiry date and an IP restriction.');
+                'Site admin > Server > Web services > Manage tokens: delete unused tokens, give the rest an expiry date and an IP '
+                    . 'restriction.'
+            );
         }
     }
     // Scheduled tasks that were changed from their defaults or set to run very often.
     $custom = $db->all('SELECT classname FROM {task_scheduled} WHERE customised = 1');
     if ($custom) {
-        $r->add('info', 'Moodle settings', count($custom) . ' scheduled task(s) changed from their defaults', '',
-            'Check that each change was made on purpose.', array_slice(array_column($custom, 'classname'), 0, 30));
+        $r->add(
+            'info',
+            'Moodle settings',
+            count($custom) . ' scheduled task(s) changed from their defaults',
+            '',
+            'Check that each change was made on purpose.',
+            array_slice(array_column($custom, 'classname'), 0, 30)
+        );
     }
 }
 
-/** Backups, dumps, environment files and old copies of config.php that the web server may hand out. */
+/**
+ * Backups, dumps, environment files and old copies of config.php that the web server may hand out.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ */
 function ms_check_exposed_files(MS_Report $r, MS_Moodle $m): void {
     MS_CLI::section('Files the web server could hand out');
     $web = rtrim($m->webroot, '/');
     $bad = [];
     $critical = [];
+    // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
     $pattern = '/(\.(sql|sql\.gz|sql\.bz2|sql\.zip|dump|bak|old|orig|save|swp|tar|tar\.gz|tgz|zip|7z|rar|log)$|^\.env(\..*)?$|^config\.php.+$|'
         . '~$)/i';
-    $dr = realpath($m->dataroot()) ?: '';
+    $dr = ms_dataroot_skip($m);
     foreach (ms_walk($web, array_filter([$dr, $web . '/node_modules', $web . '/.git'])) as $f) {
         $rel = ms_rel($f, $web);
         if (substr_count($rel, '/') > 3) {
@@ -2140,35 +3678,58 @@ function ms_check_exposed_files(MS_Report $r, MS_Moodle $m): void {
         }
         $b = basename($f);
         $depth = substr_count($rel, '/');
-        if ((preg_match('/^(adminer[\w.-]*|phpmyadmin)\.php$/i', $b) && $depth <= 1 && !ms_starts($rel, 'local/adminer/'))
-                || (preg_match('/^(phpinfo|info|test)\.php$/i', $b) && $depth === 0)) {
+        if (
+            (preg_match('/^(adminer[\w.-]*|phpmyadmin)\.php$/i', $b) && $depth <= 1 && !ms_starts($rel, 'local/adminer/'))
+                || (preg_match('/^(phpinfo|info|test)\.php$/i', $b) && $depth === 0)
+        ) {
             $critical[] = $rel;
-        } else if (preg_match($pattern, $b) && !preg_match('#(^|/)(tests?|fixtures|amd|yui|lib/[^/]+/tests)/#', $rel)
-                && !preg_match('#^(public/)?lib/dml/[a-z_]+\.sql$#', $rel)) {
+        } else if (
+            preg_match($pattern, $b) && !preg_match('#(^|/)(tests?|fixtures|amd|yui|lib/[^/]+/tests)/#', $rel)
+                && !preg_match('#^(public/)?lib/dml/[a-z_]+\.sql$#', $rel)
+        ) {
             $bad[] = $rel;
         }
     }
     if (is_dir($web . '/.git')) {
-        $r->add('medium', 'Files', 'A .git folder is inside the web root',
+        $r->add(
+            'medium',
+            'Files',
+            'A .git folder is inside the web root',
             'If the web server hands it out, anyone can download your code history, including any secrets ever committed.',
-            'Make sure the web server refuses /.git (the hardening kit does), or deploy without it.');
+            'Make sure the web server refuses /.git (the hardening kit does), or deploy without it.'
+        );
     }
     if ($critical) {
-        $r->add('critical', 'Files', 'Database or server tools are in the web root',
+        $r->add(
+            'critical',
+            'Files',
+            'Database or server tools are in the web root',
             'Tools like Adminer and phpinfo pages are among the first things attack bots request.',
-            'Delete them from the web root.', $critical);
+            'Delete them from the web root.',
+            $critical
+        );
     }
     if ($bad) {
-        $r->add('high', 'Files', count($bad) . ' backup, dump or environment file(s) in the web root',
-            'Database dumps, ZIP backups and old copies of config.php can be downloaded by anyone who guesses the name, including the database password.',
+        $r->add(
+            'high',
+            'Files',
+            count($bad) . ' backup, dump or environment file(s) in the web root',
+            'Database dumps, ZIP backups and old copies of config.php can be downloaded by anyone who guesses the name, including '
+                . 'the database password.',
             'Move them out of the web root, and block these extensions in the web server (the hardening kit does this).',
-            array_slice($bad, 0, 40));
+            array_slice($bad, 0, 40)
+        );
     } else {
         $r->pass('Files', 'No backups, dumps or old config files in the web root');
     }
 }
 
-/** Disk space, operating system support and network services that should not face the internet. */
+/**
+ * Disk space, operating system support and network services that should not face the internet.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ */
 function ms_check_server_health(MS_Report $r, MS_Moodle $m): void {
     MS_CLI::section('Server health');
     $dr = $m->dataroot();
@@ -2178,10 +3739,21 @@ function ms_check_server_health(MS_Report $r, MS_Moodle $m): void {
         if ($free !== false && $total) {
             $pct = $free / $total * 100;
             if ($pct < 3) {
-                $r->add('high', 'Server', 'moodledata disk is almost full (' . round($pct, 1) . '% free)',
-                    'A full disk stops uploads, sessions and logging, and hides what an attacker does next.', 'Free space or grow the disk now.');
+                $r->add(
+                    'high',
+                    'Server',
+                    'moodledata disk is almost full (' . round($pct, 1) . '% free)',
+                    'A full disk stops uploads, sessions and logging, and hides what an attacker does next.',
+                    'Free space or grow the disk now.'
+                );
             } else if ($pct < 10) {
-                $r->add('medium', 'Server', 'moodledata disk is getting full (' . round($pct, 1) . '% free)', '', 'Plan more space.');
+                $r->add(
+                    'medium',
+                    'Server',
+                    'moodledata disk is getting full (' . round($pct, 1) . '% free)',
+                    '',
+                    'Plan more space.'
+                );
             }
         }
     }
@@ -2192,9 +3764,13 @@ function ms_check_server_health(MS_Report $r, MS_Moodle $m): void {
         $eol = ['ubuntu' => '22.04', 'debian' => '11', 'centos' => '99', 'rhel' => '8', 'rocky' => '8', 'almalinux' => '8'];
         $name = (string) ($os['PRETTY_NAME'] ?? ($id . ' ' . $ver));
         if ($id === 'centos' || (isset($eol[$id]) && $ver !== '' && version_compare($ver, $eol[$id], '<'))) {
-            $r->add('high', 'Server', 'The operating system is out of standard support: ' . $name,
+            $r->add(
+                'high',
+                'Server',
+                'The operating system is out of standard support: ' . $name,
                 'Unsupported systems stop getting security fixes for the kernel, OpenSSL, SSH and PHP.',
-                'Upgrade to a supported release, or confirm you have paid extended security maintenance.');
+                'Upgrade to a supported release, or confirm you have paid extended security maintenance.'
+            );
         }
     }
     $ss = ms_cmd('ss -ltnH');
@@ -2208,19 +3784,45 @@ function ms_check_server_health(MS_Report $r, MS_Moodle $m): void {
             }
         }
         if ($open) {
-            $r->add('high', 'Server', 'Database or cache services listen on every network interface',
-                'If the firewall ever slips, these are reachable from the internet. Redis and Memcached have no password by default.',
-                'Bind them to 127.0.0.1 or a private network, and require a password for Redis.', array_values(array_unique($open)));
+            $r->add(
+                'high',
+                'Server',
+                'Database or cache services listen on every network interface',
+                'If the firewall ever slips, these are reachable from the internet. Redis and Memcached have no password by '
+                    . 'default.',
+                'Bind them to 127.0.0.1 or a private network, and require a password for Redis.',
+                array_values(array_unique($open))
+            );
         }
     }
 }
 
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+
 // Code integrity: compare the site's code with a clean copy of the same Moodle
 // release, then verify third-party plugins against the Moodle plugins directory.
-// ---------------------------------------------------------------------------
 
-/** Locate or fetch a clean copy of this Moodle release. Returns its root dir or null. */
+/**
+ * Locate or fetch a clean copy of this Moodle release. Returns its root dir or null.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param MS_Report $r
+ * @return string|null
+ */
 function ms_reference(MS_Moodle $m, array $opts, MS_Report $r): ?string {
     if (!empty($opts['reference'])) {
         $ref = rtrim($opts['reference'], '/');
@@ -2240,7 +3842,9 @@ function ms_reference(MS_Moodle $m, array $opts, MS_Report $r): ?string {
     if (is_file($cache . '/.complete')) {
         return $cache;
     }
-    MS_CLI::say('  Downloading clean Moodle ' . $tag . ' from github.com/moodle/moodle to compare files (one time, about 100 MB)...');
+    MS_CLI::say(
+        '  Downloading clean Moodle ' . $tag . ' from github.com/moodle/moodle to compare files (one time, about 100 MB)...'
+    );
     @mkdir($cache, 0700, true);
     $tgz = $cache . '.tar.gz';
     $ok = false;
@@ -2249,19 +3853,124 @@ function ms_reference(MS_Moodle $m, array $opts, MS_Report $r): ?string {
         @unlink($tgz);
         $ok = is_file($cache . '/version.php') || is_file($cache . '/public/version.php');
     }
+    if (!$ok && class_exists('ZipArchive')) {
+        // Inside Moodle there is no shell: fetch the ZIP of the same tag and unpack it with PHP.
+        $zipf = $cache . '.zip';
+        if (ms_http_get('https://codeload.github.com/moodle/moodle/zip/refs/tags/' . $tag, 900, $zipf)) {
+            $ok = ms_extract_zip($zipf, $cache, true, 60000, 1536 * 1024 * 1024)
+                && (is_file($cache . '/version.php') || is_file($cache . '/public/version.php'));
+        }
+        @unlink($zipf);
+    }
     if (!$ok && ms_which('git')) {
-        ms_cmd('rm -rf ' . escapeshellarg($cache) . ' && git -c advice.detachedHead=false clone -q --depth 1 --branch ' . escapeshellarg($tag) . ' https://github.com/moodle/moodle.git ' . escapeshellarg($cache) . ' && rm -rf ' . escapeshellarg($cache . '/.git'));
+        ms_cmd(
+            'rm -rf ' . escapeshellarg($cache) . ' && git -c advice.detachedHead=false clone -q --depth 1 --branch '
+                . escapeshellarg($tag) . ' https://github.com/moodle/moodle.git ' . escapeshellarg($cache) . ' && rm -rf '
+                . escapeshellarg($cache . '/.git')
+        );
         $ok = is_file($cache . '/version.php') || is_file($cache . '/public/version.php');
     }
     if (!$ok) {
-        $r->note('Could not download a clean copy of Moodle ' . $tag . ' (no internet access?). Core files were checked with signatures only. Pass --reference=/path/to/clean/moodle for a full comparison.');
+        $r->note(
+            'Could not download a clean copy of Moodle ' . $tag . ' (no internet access?). Core files were checked with signatures '
+                . 'only. Pass --reference=/path/to/clean/moodle for a full comparison.'
+        );
         return null;
     }
     touch($cache . '/.complete');
     return $cache;
 }
 
-/** Map of rel path => [size, path] for every file under $root (minus skips). */
+/**
+ * Unpack a ZIP safely: regular files only, no absolute or parent paths, no links, and limits on the number
+ * of files and their total size (a small archive can expand to fill the disk).
+ *
+ * @param string $zipf the archive
+ * @param string $dest folder to unpack into
+ * @param bool $strip drop the single top-level folder
+ * @param int $maxfiles
+ * @param int $maxbytes total uncompressed size allowed
+ * @return bool
+ */
+function ms_extract_zip(string $zipf, string $dest, bool $strip, int $maxfiles, int $maxbytes): bool {
+    $z = new \ZipArchive();
+    if ($z->open($zipf) !== true) {
+        return false;
+    }
+    if ($z->numFiles > $maxfiles) {
+        $z->close();
+        return false;
+    }
+    $total = 0;
+    for ($i = 0; $i < $z->numFiles; $i++) {
+        $st = $z->statIndex($i);
+        $total += (int) ($st['size'] ?? 0);
+        if ($total > $maxbytes) {
+            $z->close();
+            return false;
+        }
+    }
+    @mkdir($dest, 0700, true);
+    for ($i = 0; $i < $z->numFiles; $i++) {
+        $name = (string) $z->getNameIndex($i);
+        $z->getExternalAttributesIndex($i, $os, $attr);
+        $islink = $os === \ZipArchive::OPSYS_UNIX && (($attr >> 16) & 0170000) === 0120000;
+        if (
+            $name === '' || $islink || ms_contains($name, '..') || $name[0] === '/' || ms_contains($name, '\\')
+                || substr($name, -1) === '/'
+        ) {
+            continue;
+        }
+        if ($strip) {
+            $cut = strpos($name, '/');
+            if ($cut === false) {
+                continue;
+            }
+            $name = substr($name, $cut + 1);
+            if ($name === '') {
+                continue;
+            }
+        }
+        $out = $dest . '/' . $name;
+        @mkdir(dirname($out), 0700, true);
+        $in = $z->getStream($z->getNameIndex($i));
+        $fh = $in ? @fopen($out, 'xb') : false;
+        if (!$in || !$fh) {
+            continue;
+        }
+        stream_copy_to_stream($in, $fh, $maxbytes);
+        fclose($fh);
+        fclose($in);
+    }
+    $z->close();
+    return true;
+}
+
+/**
+ * Use the clean copy's own list of standard plugins, not the site's (which an attacker can edit to
+ * make a planted plugin look like part of Moodle).
+ *
+ * @param MS_Moodle $m
+ * @param string $ref
+ * @return void
+ */
+function ms_use_reference_plugin_list(MS_Moodle $m, string $ref): void {
+    foreach ([$ref . '/lib/plugins.json', $ref . '/public/lib/plugins.json'] as $pj) {
+        $p = json_decode(ms_read($pj, 4194304), true);
+        if (is_array($p['standard'] ?? null)) {
+            $m->standard = $p['standard'];
+            return;
+        }
+    }
+}
+
+/**
+ * Map of rel path => [size, path] for every file under $root (minus skips).
+ *
+ * @param string $root
+ * @param array $skip
+ * @return array
+ */
 function ms_index(string $root, array $skip): array {
     $idx = [];
     foreach (ms_walk($root, $skip) as $f) {
@@ -2270,7 +3979,17 @@ function ms_index(string $root, array $skip): array {
     return $idx;
 }
 
+/**
+ * Whether two files have different content.
+ *
+ * @param string $a
+ * @param string $b
+ * @return bool
+ */
 function ms_files_differ(string $a, string $b): bool {
+    if (is_link($a) || is_link($b)) {
+        return !(is_link($a) && is_link($b) && readlink($a) === readlink($b));
+    }
     $sa = @filesize($a);
     $sb = @filesize($b);
     if ($sa !== $sb) {
@@ -2279,8 +3998,24 @@ function ms_files_differ(string $a, string $b): bool {
     return sha1_file($a) !== sha1_file($b);
 }
 
+/**
+ * Compare the Moodle code with a clean copy of the same release.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param array $opts
+ */
 function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
     MS_CLI::section('Moodle code integrity');
+    $ref = ms_reference($m, $opts, $r);
+    if ($ref) {
+        ms_use_reference_plugin_list($m, $ref);
+    } else {
+        $r->note(
+            'Which plugins are part of Moodle was taken from the site\'s own lib/plugins.json, because no clean copy of Moodle was '
+                . 'available.'
+        );
+    }
     $plugins = $m->plugins();
     $addon = [];
     foreach ($plugins as $comp => $p) {
@@ -2293,29 +4028,50 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
     // Known-bad and suspicious directories first.
     foreach (MS_IOC_DIRS as $rel => $why) {
         if (is_dir($m->webroot . '/' . $rel)) {
-            $r->add('critical', 'Plugins', 'Known backdoor plugin present: ' . $rel, $why . '.', 'The site is compromised. Take it offline, keep a copy, remove the plugin, then follow the clean-up steps in the README.', [$m->webroot . '/' . $rel]);
+            $r->add(
+                'critical',
+                'Plugins',
+                'Known backdoor plugin present: ' . $rel,
+                $why . '.',
+                'The site is compromised. Take it offline, keep a copy, remove the plugin, then follow the clean-up steps in the '
+                    . 'README.',
+                [$m->webroot . '/' . $rel]
+            );
         }
     }
     foreach (MS_REVIEW_DIRS as $rel => $why) {
         if (is_dir($m->webroot . '/' . $rel)) {
-            $r->add('medium', 'Plugins', 'Review plugin: ' . $rel, $why, 'If you did not install it, treat the site as compromised.', [$m->webroot . '/' . $rel]);
+            $r->add(
+                'medium',
+                'Plugins',
+                'Review plugin: ' . $rel,
+                $why,
+                'If you did not install it, treat the site as compromised.',
+                [$m->webroot . '/' . $rel]
+            );
         }
     }
     foreach ($addon as $comp => $p) {
         if (!is_file($p['dir'] . '/version.php')) {
-            $r->add('high', 'Plugins', 'Folder in a plugin location has no version.php: ' . ms_rel($p['dir'], $m->root), 'Real plugins always have version.php. Attackers drop webshell folders into local/, theme/ or mod/.', 'Inspect and remove it if you do not know it.', [$p['dir']]);
+            $r->add(
+                'high',
+                'Plugins',
+                'Folder in a plugin location has no version.php: ' . ms_rel($p['dir'], $m->root),
+                'Real plugins always have version.php. Attackers drop webshell folders into local/, theme/ or mod/.',
+                'Inspect and remove it if you do not know it.',
+                [$p['dir']]
+            );
         }
     }
 
     // Exclusions: data inside the code tree, VCS, node modules, add-on plugin folders (handled separately).
-    $dr = realpath($m->dataroot()) ?: '';
+    $dr = ms_dataroot_skip($m);
     $skip = array_filter([$dr, $m->root . '/.git', $m->root . '/node_modules', $m->webroot . '/node_modules']);
     $addondirs = array_map(function ($p) {
         return $p['dir'];
     }, $addon);
     $skip = array_merge($skip, array_values($addondirs));
 
-    $ref = ms_reference($m, $opts, $r);
     $plus = ms_contains($m->release, '+');
     $site = ms_index($m->root, $skip);
     $added = [];
@@ -2348,7 +4104,10 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
             }
         }
         if ($vendor) {
-            $r->note(count($vendor) . ' files in vendor/ (composer libraries) are not in the GitHub release, so they were checked with signatures instead.');
+            $r->note(
+                count($vendor) . ' files in vendor/ (composer libraries) are not in the GitHub release, so they were checked with '
+                    . 'signatures instead.'
+            );
         }
         $r->meta['integrity_reference'] = $ref;
         $r->meta['integrity_files_compared'] = count($site);
@@ -2366,10 +4125,10 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
                 $sigfound[$rel] = $hits;
             }
         }
-        $addedPhp = array_filter(array_keys($added), function ($rel) {
+        $addedphp = array_filter(array_keys($added), function ($rel) {
             return ms_is_php_like($rel);
         });
-        $modPhp = array_filter(array_keys($modified), function ($rel) {
+        $modphp = array_filter(array_keys($modified), function ($rel) {
             return ms_is_php_like($rel);
         });
         foreach ($sigfound as $rel => $hits) {
@@ -2378,31 +4137,69 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
             $ev = array_map(function ($h) {
                 return $h[2] . ($h[3] ? ' — ' . $h[3] : '');
             }, $hits);
-            $r->add($sev === 'low' ? 'medium' : $sev, 'Code', $kind . ' core file with suspicious code: ' . $rel, 'This file is not identical to Moodle ' . $m->short_release() . ' and contains patterns used by webshells and backdoors.',
-                'Compare it with the official file. If you did not change it, the site is compromised.', $ev);
+            $r->add(
+                $sev === 'low' ? 'medium' : $sev,
+                'Code',
+                $kind . ' core file with suspicious code: ' . $rel,
+                'This file is not identical to Moodle ' . $m->short_release() . ' and contains patterns used by webshells and '
+                    . 'backdoors.',
+                'Compare it with the official file. If you did not change it, the site is compromised.',
+                $ev
+            );
         }
-        $overrides = array_filter($addedPhp, function ($rel) {
+        $overrides = array_filter($addedphp, function ($rel) {
             return in_array(basename($rel), ['.user.ini', '.htaccess', 'php.ini'], true);
         });
-        $addedClean = array_values(array_diff($addedPhp, array_keys($sigfound), $overrides));
-        $modClean = array_values(array_diff($modPhp, array_keys($sigfound)));
-        if ($addedClean) {
-            $r->add($plus ? 'medium' : 'high', 'Code', count($addedClean) . ' PHP file(s) added to Moodle core folders', ($plus ? 'Your site runs a weekly build (' . $m->release . '), so some of these may be legitimate fixes added after the ' . $m->short_release() . ' release. ' : '') . 'Backdoors are often added as harmless-looking PHP files next to core files.',
-                'Review each file. For an exact comparison, pass --reference with the matching Moodle package, or upgrade to the latest release.', array_slice($addedClean, 0, 40));
+        $addedclean = array_values(array_diff($addedphp, array_keys($sigfound), $overrides));
+        $modclean = array_values(array_diff($modphp, array_keys($sigfound)));
+        if ($addedclean) {
+            $r->add(
+                $plus ? 'medium' : 'high',
+                'Code',
+                count($addedclean) . ' PHP file(s) added to Moodle core folders',
+                (
+                    $plus ? 'Your site runs a weekly build (' . $m->release . '), so some of these may be legitimate fixes added '
+                        . 'after the ' . $m->short_release() . ' release. ' : ''
+                ) . 'Backdoors are often added as harmless-looking PHP files next to core files.',
+                'Review each file. For an exact comparison, pass --reference with the matching Moodle package, or upgrade to the '
+                    . 'latest release.',
+                array_slice($addedclean, 0, 40)
+            );
         }
-        if ($modClean) {
-            $r->add($plus ? 'low' : 'high', 'Code', count($modClean) . ' Moodle core PHP file(s) differ from the official release', $plus ? 'Expected on a weekly build (' . $m->release . ').' : 'Core files should be identical to the release unless you patched Moodle yourself.',
-                'Review the changes (diff against the official file).', array_slice($modClean, 0, 40));
+        if ($modclean) {
+            $r->add(
+                $plus ? 'low' : 'high',
+                'Code',
+                count($modclean) . ' Moodle core PHP file(s) differ from the official release',
+                $plus ? 'Expected on a weekly build (' . $m->release . ').' : 'Core files should be identical to the release '
+                    . 'unless you patched Moodle yourself.',
+                'Review the changes (diff against the official file).',
+                array_slice($modclean, 0, 40)
+            );
         }
-        $otherAdded = array_diff(array_keys($added), $addedPhp);
-        $hidden = array_filter($otherAdded, function ($rel) {
-            return (bool) preg_match('#(^|/)\.(?!git|github|eslint|stylelint|jshint|shifter|nvmrc|grunt|travis|upgradenotes|editorconfig|gherkin|phpcs)#', $rel);
+        $otheradded = array_diff(array_keys($added), $addedphp);
+        $hidden = array_filter($otheradded, function ($rel) {
+            return (bool) preg_match(
+                // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+                '#(^|/)\.(?!git|github|eslint|stylelint|jshint|shifter|nvmrc|grunt|travis|upgradenotes|editorconfig|gherkin|phpcs)#',
+                $rel
+            );
         });
         if ($hidden) {
-            $r->add('medium', 'Code', count($hidden) . ' hidden file(s) added to the Moodle code', 'Hidden files (starting with a dot) are a common hiding place.', 'Review them.', array_slice(array_values($hidden), 0, 30));
+            $r->add(
+                'medium',
+                'Code',
+                count($hidden) . ' hidden file(s) added to the Moodle code',
+                'Hidden files (starting with a dot) are a common hiding place.',
+                'Review them.',
+                array_slice(array_values($hidden), 0, 30)
+            );
         }
-        if (!$sigfound && !$addedClean && !$modClean) {
-            $r->pass('Code', 'Moodle core code matches the official ' . $m->short_release() . ' release (' . count($site) . ' files)');
+        if (!$sigfound && !$addedclean && !$modclean) {
+            $r->pass(
+                'Code',
+                'Moodle core code matches the official ' . $m->short_release() . ' release (' . count($site) . ' files)'
+            );
         }
     } else {
         // No reference: signature scan of all code (high-confidence signatures only).
@@ -2420,7 +4217,14 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
             $ev = array_map(function ($h) {
                 return $h[2] . ($h[3] ? ' — ' . $h[3] : '');
             }, $hits);
-            $r->add(ms_worst($hits), 'Code', 'Suspicious code in ' . $rel, 'Matches patterns used by webshells and backdoors.', 'Compare with the official Moodle file; if you did not change it, the site is compromised.', $ev);
+            $r->add(
+                ms_worst($hits),
+                'Code',
+                'Suspicious code in ' . $rel,
+                'Matches patterns used by webshells and backdoors.',
+                'Compare with the official Moodle file; if you did not change it, the site is compromised.',
+                $ev
+            );
         }
         if (!$sigfound) {
             $r->pass('Code', 'No webshell patterns found in Moodle core code (' . $scanned . ' PHP files; signature scan only)');
@@ -2431,11 +4235,32 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
     foreach ($site as $rel => $abs) {
         $b = basename($rel);
         if ($b === '.user.ini' || $b === '.htaccess' || $b === 'php.ini') {
-            $txt = (string) @file_get_contents($abs);
-            if (preg_match('/auto_(?:prepend|append)_file|AddType\s+application\/x-httpd-php|AddHandler\s+\S*php|SetHandler\s+\S*php|php_value\s+auto_/i', $txt, $mm)) {
-                $r->add('critical', 'Code', 'Web server override that runs extra PHP: ' . $rel, 'It contains "' . $mm[0] . '". Attackers use this to execute images or prepend a backdoor to every page.', 'Remove it and look for the file it points to.', [$abs]);
+            $txt = ms_read($abs, 1048576);
+            if (
+                preg_match(
+                    // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
+                    '/auto_(?:prepend|append)_file|AddType\s+application\/x-httpd-php|AddHandler\s+\S*php|SetHandler\s+\S*php|php_value\s+auto_/i',
+                    $txt,
+                    $mm
+                )
+            ) {
+                $r->add(
+                    'critical',
+                    'Code',
+                    'Web server override that runs extra PHP: ' . $rel,
+                    'It contains "' . $mm[0] . '". Attackers use this to execute images or prepend a backdoor to every page.',
+                    'Remove it and look for the file it points to.',
+                    [$abs]
+                );
             } else if ($b !== '.htaccess' && !ms_starts($rel, 'vendor/')) {
-                $r->add('medium', 'Code', 'PHP settings override file in the code: ' . $rel, '', 'Remove it unless you added it.', [$abs]);
+                $r->add(
+                    'medium',
+                    'Code',
+                    'PHP settings override file in the code: ' . $rel,
+                    '',
+                    'Remove it unless you added it.',
+                    [$abs]
+                );
             }
         }
     }
@@ -2443,7 +4268,14 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
     ms_check_addons($r, $m, $addon, $opts);
 }
 
-/** Verify add-on plugins: compare with the official ZIP from moodle.org where possible, else signature scan. */
+/**
+ * Verify add-on plugins: compare with the official ZIP from moodle.org where possible, else signature scan.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param array $addon
+ * @param array $opts
+ */
 function ms_check_addons(MS_Report $r, MS_Moodle $m, array $addon, array $opts): void {
     if (!$addon) {
         return;
@@ -2474,12 +4306,20 @@ function ms_check_addons(MS_Report $r, MS_Moodle $m, array $addon, array $opts):
     $verified = 0;
     $limit = (int) ($opts['max-plugin-downloads'] ?? 60);
     foreach ($addon as $comp => $p) {
-        $vtext = (string) @file_get_contents($p['dir'] . '/version.php');
+        $vtext = ms_read($p['dir'] . '/version.php', 1048576);
         $pv = MS_Moodle::parse_assignments($vtext, 'plugin');
         $declared = (string) ($pv['component'] ?? '');
         $version = (string) ($pv['version'] ?? '');
         if ($declared !== '' && $declared !== $comp) {
-            $r->add('high', 'Plugins', 'Plugin folder name does not match its component: ' . ms_rel($p['dir'], $m->root), 'version.php says "' . $declared . '" but the folder means "' . $comp . '". Copies of other plugins are used to disguise backdoors.', 'Inspect it.', [$p['dir']]);
+            $r->add(
+                'high',
+                'Plugins',
+                'Plugin folder name does not match its component: ' . ms_rel($p['dir'], $m->root),
+                'version.php says "' . $declared . '" but the folder means "' . $comp . '". Copies of other plugins are used to '
+                    . 'disguise backdoors.',
+                'Inspect it.',
+                [$p['dir']]
+            );
         }
         $official = null;
         if ($pluglist !== null) {
@@ -2493,13 +4333,26 @@ function ms_check_addons(MS_Report $r, MS_Moodle $m, array $addon, array $opts):
                     }
                 }
                 if (!$official) {
-                    $r->add('low', 'Plugins', $comp . ' ' . $version . ' is not a version published on moodle.org', 'It may be a development copy or modified. It was scanned with signatures instead.', 'Install the official release from moodle.org/plugins.');
+                    $r->add(
+                        'low',
+                        'Plugins',
+                        $comp . ' ' . $version . ' is not a version published on moodle.org',
+                        'It may be a development copy or modified. It was scanned with signatures instead.',
+                        'Install the official release from moodle.org/plugins.'
+                    );
                 }
             }
         }
         $diffs = null;
         if ($official && $limit-- > 0 && class_exists('ZipArchive')) {
-            $diffs = ms_compare_plugin_zip($p['dir'], $comp, $version, $official['downloadurl'], $opts);
+            $diffs = ms_compare_plugin_zip(
+                $p['dir'],
+                $comp,
+                $version,
+                $official['downloadurl'],
+                $opts,
+                (string) ($official['downloadmd5'] ?? '')
+            );
         }
         if (is_array($diffs)) {
             $verified++;
@@ -2513,8 +4366,15 @@ function ms_check_addons(MS_Report $r, MS_Moodle $m, array $addon, array $opts):
                 $ev = $hits ? array_map(function ($h) {
                     return $h[2] . ($h[3] ? ' — ' . $h[3] : '');
                 }, $hits) : [];
-                $r->add($sev, 'Plugins', $kind . ' file in plugin ' . $comp . ': ' . $rel, 'This file is not in the official ' . $comp . ' ' . $version . ' package from moodle.org. Trojanised plugins are a quiet way to keep a backdoor.',
-                    'Reinstall the plugin from moodle.org and find out how the file got there.', $ev);
+                $r->add(
+                    $sev,
+                    'Plugins',
+                    $kind . ' file in plugin ' . $comp . ': ' . $rel,
+                    'This file is not in the official ' . $comp . ' ' . $version . ' package from moodle.org. Trojanised plugins '
+                        . 'are a quiet way to keep a backdoor.',
+                    'Reinstall the plugin from moodle.org and find out how the file got there.',
+                    $ev
+                );
             }
             continue;
         }
@@ -2528,21 +4388,45 @@ function ms_check_addons(MS_Report $r, MS_Moodle $m, array $addon, array $opts):
                 $ev = array_map(function ($h) {
                     return $h[2] . ($h[3] ? ' — ' . $h[3] : '');
                 }, $hits);
-                $r->add(ms_worst($hits), 'Plugins', 'Suspicious code in plugin ' . $comp . ': ' . ms_rel($f, $p['dir']), '', 'Compare with the plugin\'s official release.', $ev);
+                $r->add(
+                    ms_worst($hits),
+                    'Plugins',
+                    'Suspicious code in plugin ' . $comp . ': ' . ms_rel($f, $p['dir']),
+                    '',
+                    'Compare with the plugin\'s official release.',
+                    $ev
+                );
             }
         }
     }
     if ($unknown) {
-        $r->add('medium', 'Plugins', count($unknown) . ' add-on plugin(s) are not in the Moodle plugins directory', 'They could be your own or a vendor\'s, but backdoor plugins are never listed. These were checked with signatures only.',
-            'Confirm where each came from.', $unknown);
+        $r->add(
+            'medium',
+            'Plugins',
+            count($unknown) . ' add-on plugin(s) are not in the Moodle plugins directory',
+            'They could be your own or a vendor\'s, but backdoor plugins are never listed. '
+                . 'These were checked with signatures only.',
+            'Confirm where each came from.',
+            $unknown
+        );
     }
     if ($verified) {
         $r->note($verified . ' add-on plugin(s) were compared file-by-file with their official moodle.org packages.');
     }
 }
 
-/** Download the official plugin ZIP (cached) and diff. Returns list of [relpath, 'Added'|'Changed'] or null on failure. */
-function ms_compare_plugin_zip(string $dir, string $comp, string $version, string $url, array $opts): ?array {
+/**
+ * Download the official plugin ZIP (cached) and diff. Returns list of [relpath, 'Added'|'Changed'] or null on failure.
+ *
+ * @param string $dir
+ * @param string $comp
+ * @param string $version
+ * @param string $url
+ * @param array $opts
+ * @param string $md5
+ * @return array|null
+ */
+function ms_compare_plugin_zip(string $dir, string $comp, string $version, string $url, array $opts, string $md5 = ''): ?array {
     $cache = ms_cache_dir($opts) . '/plugins/' . $comp . '-' . $version;
     if (!is_file($cache . '/.complete')) {
         @mkdir($cache, 0700, true);
@@ -2550,23 +4434,15 @@ function ms_compare_plugin_zip(string $dir, string $comp, string $version, strin
         if (!ms_http_get($url, 300, $zipf)) {
             return null;
         }
-        $z = new \ZipArchive();
-        if ($z->open($zipf) !== true) {
+        if ($md5 !== '' && !hash_equals(strtolower($md5), (string) md5_file($zipf))) {
             @unlink($zipf);
+            return null; // Not the package moodle.org published.
+        }
+        $ok = ms_extract_zip($zipf, $cache, false, 20000, 512 * 1024 * 1024);
+        @unlink($zipf);
+        if (!$ok) {
             return null;
         }
-        // Extract safely: only regular entries, no path traversal.
-        for ($i = 0; $i < $z->numFiles; $i++) {
-            $name = $z->getNameIndex($i);
-            if ($name === false || ms_contains($name, '..') || $name[0] === '/' || substr($name, -1) === '/') {
-                continue;
-            }
-            $dest = $cache . '/' . $name;
-            @mkdir(dirname($dest), 0700, true);
-            file_put_contents($dest, $z->getFromIndex($i));
-        }
-        $z->close();
-        @unlink($zipf);
         touch($cache . '/.complete');
     }
     $top = glob($cache . '/*', GLOB_ONLYDIR);
@@ -2585,10 +4461,30 @@ function ms_compare_plugin_zip(string $dir, string $comp, string $version, strin
     return $out;
 }
 
-// ---------------------------------------------------------------------------
-// External probe (safe GET requests to your own site) and the hardening kit.
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
+// External probe (safe GET requests to your own site) and the hardening kit.
+
+/**
+ * Request a URL and return its status, headers and the start of its body.
+ *
+ * @param string $url
+ * @param string $method
+ * @return array
+ */
 function ms_http_probe(string $url, string $method = 'GET'): array {
     if (!function_exists('curl_init')) {
         return [0, [], ''];
@@ -2616,6 +4512,13 @@ function ms_http_probe(string $url, string $method = 'GET'): array {
     return [$code, $headers, substr($body, 0, 65536)];
 }
 
+/**
+ * Check what the public website exposes.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle|null $m
+ * @param string $url
+ */
 function ms_check_web(MS_Report $r, ?MS_Moodle $m, string $url): void {
     MS_CLI::section('From the outside: ' . $url);
     $url = rtrim($url, '/');
@@ -2631,66 +4534,145 @@ function ms_check_web(MS_Report $r, ?MS_Moodle $m, string $url): void {
         }
     }
     if ($leaks) {
-        $r->add('low', 'Web server', 'Server and PHP versions are advertised', 'Mass scanners use these headers to pick targets for bugs like PHP2Shell.', 'Set expose_php = Off, ServerTokens Prod (Apache) or server_tokens off (nginx).', $leaks);
+        $r->add(
+            'low',
+            'Web server',
+            'Server and PHP versions are advertised',
+            'Mass scanners use these headers to pick targets for bugs like PHP2Shell.',
+            'Set expose_php = Off, ServerTokens Prod (Apache) or server_tokens off (nginx).',
+            $leaks
+        );
     }
     if (ms_starts($url, 'https://') && empty($h['strict-transport-security'])) {
-        $r->add('low', 'Web server', 'No HSTS header', '', 'Add Strict-Transport-Security: max-age=31536000 (see the generated web server config).');
+        $r->add(
+            'low',
+            'Web server',
+            'No HSTS header',
+            '',
+            'Add Strict-Transport-Security: max-age=31536000 (see the generated web server config).'
+        );
     }
     if (ms_starts($url, 'http://')) {
-        $r->add('medium', 'Web server', 'Site is checked over plain HTTP', 'Passwords and session cookies can be captured.', 'Serve Moodle over HTTPS only.');
+        $r->add(
+            'medium',
+            'Web server',
+            'Site is checked over plain HTTP',
+            'Passwords and session cookies can be captured.',
+            'Serve Moodle over HTTPS only.'
+        );
     }
     $probes = [
-        ['/config.php', function ($c, $b) { return $c === 200 && trim($b) !== ''; }, 'high', 'config.php returns content', 'It should return an empty page. Output here can mean a PHP error leaking paths or an injected backdoor.'],
-        ['/.git/HEAD', function ($c, $b) { return $c === 200 && ms_starts($b, 'ref:'); }, 'high', 'The .git folder can be downloaded', 'Attackers can download your whole code history and any secrets committed to it.'],
-        ['/composer.json', function ($c, $b) { return $c === 200 && ms_contains($b, '"name"'); }, 'low', 'Developer files are public (composer.json)', 'These reveal your exact versions.'],
-        ['/lib/upgrade.txt', function ($c, $b) { return $c === 200 && strlen($b) > 50; }, 'low', 'Version-revealing text files are public (lib/upgrade.txt)', ''],
-        ['/admin/environment.xml', function ($c, $b) { return $c === 200 && ms_contains($b, '<COMPATIBILITY_MATRIX'); }, 'low', 'admin/environment.xml is public', 'Reveals your Moodle version range.'],
-        ['/admin/cli/cron.php', function ($c, $b) { return $c === 200; }, 'medium', 'Command-line scripts are reachable from the web', 'Moodle refuses to run them, but nothing in admin/cli should be served.'],
-        ['/local/moodle_webshell/webshell.php', function ($c, $b) { return $c === 200; }, 'critical', 'A known webshell answers on your site', 'local/moodle_webshell/webshell.php responded with 200.'],
-        ['/vendor/composer/installed.json', function ($c, $b) { return $c === 200; }, 'low', 'vendor/ files are public', ''],
+        ['/config.php', function ($c, $b) {
+            return $c === 200 && trim($b) !== '';
+        }, 'high', 'config.php returns content', 'It should return an empty page. Output here can mean a PHP error leaking paths '
+            . 'or an injected backdoor.'],
+        ['/.git/HEAD', function ($c, $b) {
+            return $c === 200 && ms_starts($b, 'ref:');
+        }, 'high', 'The .git folder can be downloaded', 'Attackers can download your whole code history and any secrets committed '
+            . 'to it.'],
+        ['/composer.json', function ($c, $b) {
+            return $c === 200 && ms_contains($b, '"name"');
+        }, 'low', 'Developer files are public (composer.json)', 'These reveal your exact versions.'],
+        ['/lib/upgrade.txt', function ($c, $b) {
+            return $c === 200 && strlen($b) > 50;
+        }, 'low', 'Version-revealing text files are public (lib/upgrade.txt)', ''],
+        ['/admin/environment.xml', function ($c, $b) {
+            return $c === 200 && ms_contains($b, '<COMPATIBILITY_MATRIX');
+        }, 'low', 'admin/environment.xml is public', 'Reveals your Moodle version range.'],
+        ['/admin/cli/cron.php', function ($c, $b) {
+            return $c === 200;
+        }, 'medium', 'Command-line scripts are reachable from the web', 'Moodle refuses to run them, but nothing in admin/cli '
+            . 'should be served.'],
+        ['/local/moodle_webshell/webshell.php', function ($c, $b) {
+            return $c === 200;
+        }, 'critical', 'A known webshell answers on your site', 'local/moodle_webshell/webshell.php responded with 200.'],
+        ['/vendor/composer/installed.json', function ($c, $b) {
+            return $c === 200;
+        }, 'low', 'vendor/ files are public', ''],
     ];
     foreach ($probes as [$path, $test, $sev, $title, $detail]) {
         [$c, , $b] = ms_http_probe($url . $path);
         if ($test($c, $b)) {
-            $r->add($sev, 'Web server', $title, $detail, 'Block the path in the web server (see the generated config).', [$url . $path . ' → HTTP ' . $c]);
+            $r->add(
+                $sev,
+                'Web server',
+                $title,
+                $detail,
+                'Block the path in the web server (see the generated config).',
+                [$url . $path . ' → HTTP ' . $c]
+            );
         }
     }
-    // moodledata reachable over the web?
+    // Moodledata reachable over the web?
     if ($m && $m->dataroot()) {
         $dr = realpath($m->dataroot()) ?: '';
         if ($dr && ms_starts($dr . '/', $m->webroot . '/')) {
             $rel = ms_rel($dr, $m->webroot);
             [$c, , $b] = ms_http_probe($url . '/' . $rel . '/filedir/warning.txt');
             if ($c === 200) {
-                $r->add('critical', 'Web server', 'moodledata files can be downloaded from the web', 'Every uploaded file and the session data are exposed.', 'Move moodledata outside the web root now.', [$url . '/' . $rel . '/filedir/warning.txt']);
+                $r->add(
+                    'critical',
+                    'Web server',
+                    'moodledata files can be downloaded from the web',
+                    'Every uploaded file and the session data are exposed.',
+                    'Move moodledata outside the web root now.',
+                    [$url . '/' . $rel . '/filedir/warning.txt']
+                );
             }
         }
-    }
-    // Is PHP execution blocked in places it should never run?
-    [$c] = ms_http_probe($url . '/theme/boost/pix/site-shield-test.php');
-    if ($c === 404 || $c === 403) {
-        // expected
     }
     $r->pass('Web server', 'Outside checks completed against ' . $url);
 }
 
-// ---------------------------------------------------------------------------
-// Hardening kit generator
-// ---------------------------------------------------------------------------
+// Hardening kit generator.
 
+/**
+ * Write the hardening kit.
+ *
+ * The kit contains scripts that admins run as root, so every path and name written into it is checked:
+ * plain absolute paths outside system folders, and a plain user name. Values come from root's enrolled
+ * site file when there is one. A kit built from config.php (for example by the dashboard's download
+ * button, which runs as the web server) says so in every script, and the scripts check the values
+ * again before they change anything.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @return string folder written
+ */
 function ms_harden(MS_Moodle $m, array $opts): string {
     $out = rtrim($opts['out'] ?? (getcwd() . '/site-shield-hardening'), '/');
-    $webuser = ms_web_user($m);
+    $enrolled = $m->enrolled !== null;
+    $webuser = $enrolled ? (string) $m->enrolled['webuser'] : ms_web_user($m);
     $root = $m->root;
     $web = $m->webroot;
     $data = $m->dataroot() ?: '/var/moodledata';
     $public = $web !== $root;
+    $problems = array_values(array_filter([
+        ms_path_problem($root, 'The Moodle folder'),
+        ms_path_problem($web, 'The web root'),
+        ms_path_problem($data, 'moodledata'),
+        ms_valid_user($webuser) ? null : 'The web server user is not a plain user name',
+        (
+            ms_starts($data . '/', $root . '/') || ms_starts($root . '/', $data . '/')
+        ) ? 'moodledata and the Moodle folder contain each other' : null,
+        (!$enrolled && isset($m->uncertain_keys()['dataroot'])) ? 'config.php does not set $CFG->dataroot plainly' : null,
+    ]));
+    if ($problems) {
+        // Never write a value that failed the checks into a file root will run or load.
+        $root = '/path/to/moodle';
+        $web = $public ? '/path/to/moodle/public' : '/path/to/moodle';
+        $data = '/path/to/moodledata';
+        $webuser = 'www-data';
+    }
+    $source = $enrolled ? 'root\'s enrolled site file' : 'config.php (read by ' . (ms_is_root() ? 'root' : 'the web server') . ')';
+    $siteid = ms_site_id_for($m);
     foreach (['php', 'nginx', 'apache', 'modsecurity', 'moodle', 'scripts', 'firewall', 'systemd'] as $d) {
         @mkdir($out . '/' . $d, 0755, true);
     }
     $stamp = '; Generated by Site Shield ' . MS_VERSION . ' on ' . date('Y-m-d') . " for $root\n";
 
-    // 1. PHP
+    // 1. PHP.
+    // phpcs:disable moodle.Files.LineLength -- generated config or page text, kept as written.
     file_put_contents($out . '/php/99-site-shield.ini', $stamp . <<<INI
 ; Copy to your PHP conf.d folder(s) for the web (fpm and/or apache2), e.g.
 ;   /etc/php/8.3/fpm/conf.d/99-site-shield.ini
@@ -2726,18 +4708,20 @@ auto_append_file =
 ; disable_functions = pcntl_exec,proc_nice,posix_kill,posix_setuid,posix_setgid,dl,pfsockopen,show_source,system,passthru,shell_exec,popen
 INI
     );
+    // phpcs:enable moodle.Files.LineLength
     file_put_contents($out . '/php/fpm-pool-snippet.conf', <<<FPM
 ; Add to the PHP-FPM pool that serves Moodle (e.g. /etc/php/8.3/fpm/pool.d/moodle.conf)
 ; Pool values cannot be changed by the application.
 php_admin_flag[session.upload_progress.enabled] = off
-php_admin_value[open_basedir] = $root:$data:/tmp:/usr/bin:/usr/share/php
+php_admin_value[open_basedir] = $root:$data:/var/lib/site-shield/reports/$siteid:/tmp:/usr/bin:/usr/share/php
 php_admin_flag[allow_url_include] = off
 ; PHP's own stop-gap for CVE-2026-129481 until the fixed build is installed (costs some speed):
 ; pm.max_requests = 1
 FPM
     );
 
-    // 2. nginx
+    // 2. nginx.
+    // phpcs:disable moodle.Files.LineLength -- generated config or page text, kept as written.
     $deny = <<<NGX
 # Site Shield: nginx rules. Include inside the Moodle server { } block, before
 # your main "location ~ \\.php" block:   include /etc/nginx/snippets/site-shield.conf;
@@ -2764,6 +4748,7 @@ location ~* /(?:pix|fonts|yui|lib/(?:jquery|amd|yuilib|requirejs|polyfills)|them
 # Moodle never posts to / or /index.php. Needs the map in site-shield-http.conf.
 if (\$site_shield_block) { return 403; }
 NGX;
+    // phpcs:enable moodle.Files.LineLength
     file_put_contents($out . '/nginx/site-shield.conf', $deny . "\n");
     file_put_contents($out . '/nginx/site-shield-http.conf', <<<'NGX'
 # Site Shield: put in the http { } context, e.g. /etc/nginx/conf.d/site-shield-http.conf
@@ -2774,7 +4759,7 @@ map "$request_method:$uri:$http_user_agent" $site_shield_block {
 NGX
     );
 
-    // 3. Apache
+    // 3. Apache.
     file_put_contents($out . '/apache/site-shield.conf', <<<APACHE
 # Site Shield: Apache rules. Put in the Moodle <VirtualHost> or conf-enabled.
 # Requires mod_rewrite and mod_headers.
@@ -2810,7 +4795,8 @@ RewriteRule "^/(?:index\.php)?$" - [F,L]
 APACHE
     );
 
-    // 4. ModSecurity
+    // 4. ModSecurity.
+    // phpcs:disable moodle.Files.LineLength -- generated config or page text, kept as written.
     file_put_contents($out . '/modsecurity/site-shield.conf', <<<'MODSEC'
 # Site Shield: ModSecurity v2/v3 (or Coraza) rules. IDs 1931000-1931099.
 # Load after the OWASP CRS. Test in DetectionOnly first if you prefer.
@@ -2842,8 +4828,9 @@ SecRule REQUEST_FILENAME "@beginsWith /admin/tool/installaddon/" \
     SecRule REQUEST_METHOD "@streq POST"
 MODSEC
     );
+    // phpcs:enable moodle.Files.LineLength
 
-    // 5. Moodle config.php additions
+    // 5. Moodle config.php additions.
     file_put_contents($out . '/moodle/config-additions.php', <<<CFG
 <?php
 // Site Shield: add these lines to config.php ABOVE the require_once(... lib/setup.php) line.
@@ -2872,45 +4859,70 @@ MODSEC
 CFG
     );
 
-    // 6. Permission scripts
-    $lock = <<<SH
-#!/bin/sh
-# Site Shield: make Moodle code read-only for the web server.
-# Code: owned by root, readable by "$webuser". moodledata: owned by "$webuser" only.
-# Run again after every upgrade. Use unlock-for-upgrade.sh while upgrading from the web.
-set -eu
-CODE="$root"
-DATA="$data"
-WEBUSER="$webuser"
-WEBGROUP="\$(id -gn "\$WEBUSER")"
+    // 6. Permission scripts. Values are quoted for the shell and checked again when the script runs.
+    $q = function (string $v): string {
+        return escapeshellarg($v);
+    };
+    // phpcs:disable moodle.Files.LineLength -- generated config or page text, kept as written.
+    $guard = <<<'SH'
+fail() { echo "Refusing: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || fail "run this as root"
+for p in "$CODE" "$DATA"; do
+  case "$p" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/var/lib|/var/log|/var/www)
+      fail "$p is a system folder" ;;
+    /bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/lib32/*|/lib64/*|/proc/*|/root/*|/run/*|/sbin/*|/sys/*|/usr/*|/var/log/*|/var/spool/*)
+      fail "$p is inside a system folder" ;;
+    /path/to/*) fail "edit the paths at the top of this script first" ;;
+    *[!A-Za-z0-9._/@+-]*|*/../*|*/./*|*//*) fail "$p is not a plain path" ;;
+  esac
+  [ -d "$p" ] && [ ! -L "$p" ] || fail "$p is not a real folder"
+done
+[ -f "$CODE/config.php" ] || fail "$CODE has no config.php"
+[ -d "$DATA/filedir" ] || fail "$DATA does not look like moodledata (it has no filedir folder)"
+case "$DATA/" in "$CODE"/*) fail "moodledata is inside the Moodle folder" ;; esac
+case "$CODE/" in "$DATA"/*) fail "the Moodle folder is inside moodledata" ;; esac
+case "$WEBUSER" in root|*[!A-Za-z0-9_.-]*|'') fail "web user \"$WEBUSER\" is not a plain user name" ;; esac
+id "$WEBUSER" >/dev/null 2>&1 || fail "there is no user $WEBUSER"
+WEBGROUP="$(id -gn "$WEBUSER")"
+SH;
+    // phpcs:enable moodle.Files.LineLength
+    $header = "# Values below came from $source on " . date('Y-m-d') . ".\n"
+        . ($enrolled ? '' : "# This kit was not built from root's enrolled site file: CHECK THESE VALUES before running as root.\n")
+        . ($problems ? "# Site Shield refused the values it found (" . implode('; ', $problems) . "). Edit them first.\n" : '')
+        . 'CODE=' . $q($root) . "\nDATA=" . $q($data) . "\nWEBUSER=" . $q($webuser) . "\n";
+    $lock = "#!/bin/sh\n# Site Shield: make Moodle code read-only for the web server.\n"
+        . "# Code: owned by root, readable by the web server. moodledata: owned by the web server only.\n"
+        . "# Run again after every upgrade. Use unlock-for-upgrade.sh while upgrading from the web.\nset -eu\n"
+        . $header . $guard . <<<'SH'
 
-echo "Locking code in \$CODE ..."
-chown -R root:"\$WEBGROUP" "\$CODE"
-find "\$CODE" -path "\$DATA" -prune -o -type d -exec chmod 0755 {} +
-find "\$CODE" -path "\$DATA" -prune -o -type f -exec chmod 0644 {} +
-chown root:"\$WEBGROUP" "\$CODE/config.php"
-chmod 0640 "\$CODE/config.php"
+echo "Locking code in $CODE ..."
+# -h and find -P: links are changed themselves and never followed.
+chown -hR root:"$WEBGROUP" "$CODE"
+find -P "$CODE" -type d -exec chmod 0755 {} +
+find -P "$CODE" -type f -exec chmod 0644 {} +
+chmod 0640 "$CODE/config.php"
 
-echo "Locking moodledata in \$DATA ..."
-chown -R "\$WEBUSER":"\$WEBGROUP" "\$DATA"
-chmod -R u+rwX,g+rX,g-w,o-rwx "\$DATA"
+echo "Locking moodledata in $DATA ..."
+chown -hR "$WEBUSER":"$WEBGROUP" "$DATA"
+find -P "$DATA" -type d -exec chmod u+rwx,g+rx,g-w,o-rwx {} +
+find -P "$DATA" -type f -exec chmod u+rw,g+r,g-w,o-rwx {} +
 
 echo "Done. The web server can read Moodle's code but no longer change it."
 SH;
     file_put_contents($out . '/scripts/lock-permissions.sh', $lock . "\n");
-    file_put_contents($out . '/scripts/unlock-for-upgrade.sh', <<<SH
-#!/bin/sh
-# Site Shield: TEMPORARILY let the web server write Moodle code (only for a web-based upgrade).
-# Prefer CLI upgrades: sudo -u $webuser php $root/admin/cli/upgrade.php
-set -eu
-chown -R $webuser "$root"
-echo "Code is writable by $webuser. Run lock-permissions.sh as soon as the upgrade is done."
-SH
-    );
+    $unlock = "#!/bin/sh\n# Site Shield: TEMPORARILY let the web server write Moodle code (only for a web-based upgrade).\n"
+        . "# Prefer command-line upgrades: sudo -u <web user> php <moodle>/admin/cli/upgrade.php\nset -eu\n"
+        . $header . $guard . <<<'SH'
+
+chown -hR "$WEBUSER" "$CODE"
+echo "Code is writable by $WEBUSER. Run lock-permissions.sh as soon as the upgrade is done."
+SH;
+    file_put_contents($out . '/scripts/unlock-for-upgrade.sh', $unlock . "\n");
     chmod($out . '/scripts/lock-permissions.sh', 0755);
     chmod($out . '/scripts/unlock-for-upgrade.sh', 0755);
 
-    // 7. Egress firewall
+    // 7. Egress firewall.
     $uid = function_exists('posix_getpwnam') && ($p = @posix_getpwnam($webuser)) ? $p['uid'] : 33;
     file_put_contents($out . '/firewall/web-egress.nft', <<<NFT
 #!/usr/sbin/nft -f
@@ -2932,17 +4944,17 @@ table inet site_shield {
 NFT
     );
 
-    // 8. Monitoring
+    // 8. Monitoring.
     $self = realpath($_SERVER['argv'][0] ?? __FILE__) ?: __FILE__;
-    $installed = '/usr/local/bin/site-shield';
+    $installed = '/usr/local/sbin/site-shield';
     file_put_contents($out . '/systemd/site-shield-watch.service', <<<UNIT
 [Unit]
 Description=Site Shield change watch for $root
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/php $installed watch --moodle=$root --quiet
-# Add --email=you@example.com and/or --webhook=https://... for alerts.
+ExecStart=/usr/bin/php $installed watch --moodle=$root --quiet --publish
+# Alerts go to the e-mail or webhook saved by "site-shield enroll".
 UNIT
     );
     file_put_contents($out . '/systemd/site-shield-watch.timer', <<<UNIT
@@ -2958,12 +4970,24 @@ WantedBy=timers.target
 UNIT
     );
 
-    // 9. README
+    // 9. README.
+    $warning = $enrolled ? '' : "**Check before running anything as root.** This kit was built from config.php, which the web "
+        . "server may be able "
+        . "to change. Read the values at the top of each script in the scripts folder. For a kit you can trust, run \"site-shield "
+            . "enroll\" and "
+        . "\"site-shield harden\" as root on the server.\n";
+    if ($problems) {
+        $warning .= "\n**Site Shield refused the paths it found:** " . implode('; ', $problems)
+            . ". The files use placeholders; edit them first.\n";
+    }
+    // phpcs:disable moodle.Files.LineLength -- generated config or page text, kept as written.
     $steps = <<<MD
 # Site Shield hardening kit
 
 Generated for `$root` (web root `$web`, data `$data`, web user `$webuser`).
+Values came from $source.
 
+$warning
 Apply in this order. Each step says what attack it closes.
 
 | # | Do this | Closes |
@@ -2976,23 +5000,42 @@ Apply in this order. Each step says what attack it closes.
 | 6 | Include `nginx/site-shield.conf` or `apache/site-shield.conf` | Webshell paths, leaked files, PHP2Shell request shape |
 | 7 | Load `modsecurity/site-shield.conf` if you run ModSecurity/Coraza | PHP2Shell payloads, web plugin installs |
 | 8 | Load `firewall/web-egress.nft` (review ports first) | Reverse shells, Global Socket, payload downloads |
-| 9 | `site-shield baseline`, then enable `systemd/site-shield-watch.timer` | Alerts within 15 minutes of any new PHP file, admin or plugin |
+| 9 | Install the engine from the GitHub release (check its SHA-256 there), run `site-shield enroll --email=you@example.com` once, then `site-shield baseline` and enable `systemd/site-shield-watch.timer` | Alerts within 15 minutes of any new PHP file, admin or plugin, from root, where the web server cannot silence them |
 | 10 | Upgrade Moodle to the latest release for your branch, keep MFA on for admins | Known Moodle holes, credential stuffing |
 
 Test on a staging copy first. Nothing here changes your site until you copy it in place.
 MD;
+    // phpcs:enable moodle.Files.LineLength
     file_put_contents($out . '/README.md', $steps . "\n");
     return $out;
 }
 
-// ---------------------------------------------------------------------------
-// Protecting Site Shield itself: signed reports, safe writes, safe install
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+
+// Protecting Site Shield itself: signed reports, safe writes, safe install.
 
 /**
  * Write a file atomically without following a symlink an attacker may have planted.
  * The directory may be writable by the web server (moodledata), so the temporary file is
  * created with O_EXCL under a random name and then renamed over the target.
+ *
+ * @param string $file
+ * @param string $data
+ * @param int $mode
+ * @return bool
  */
 function ms_atomic_write(string $file, string $data, int $mode = 0644): bool {
     $dir = dirname($file);
@@ -3014,7 +5057,13 @@ function ms_atomic_write(string $file, string $data, int $mode = 0644): bool {
     return true;
 }
 
-/** Create a directory if needed; refuse one that is a symlink. */
+/**
+ * Create a directory if needed; refuse one that is a symlink.
+ *
+ * @param string $dir
+ * @param int $mode
+ * @return bool
+ */
 function ms_safe_mkdir(string $dir, int $mode): bool {
     if (is_link($dir)) {
         return false;
@@ -3025,7 +5074,12 @@ function ms_safe_mkdir(string $dir, int $mode): bool {
     return !is_link($dir) && is_dir($dir);
 }
 
-/** Where the signing key lives: root-only, outside Moodle and moodledata. */
+/**
+ * Where the signing key lives: root-only, outside Moodle and moodledata.
+ *
+ * @param array $opts
+ * @return string
+ */
 function ms_key_dir(array $opts): string {
     return rtrim((string) ($opts['keys'] ?? '/etc/site-shield'), '/');
 }
@@ -3034,6 +5088,8 @@ function ms_key_dir(array $opts): string {
  * Load or create the Ed25519 key that signs published reports.
  *
  * @return array|null [secret key, public key] or null when signing is unavailable
+ * @param array $opts
+ * @param bool $create
  */
 function ms_signing_key(array $opts, bool $create = true): ?array {
     if (!function_exists('sodium_crypto_sign_keypair')) {
@@ -3064,12 +5120,23 @@ function ms_signing_key(array $opts, bool $create = true): ?array {
     return [sodium_crypto_sign_secretkey($pair), sodium_crypto_sign_publickey($pair)];
 }
 
-/** Short, readable fingerprint of a public key, for comparing the CLI with the dashboard. */
+/**
+ * Short, readable fingerprint of a public key, for comparing the CLI with the dashboard.
+ *
+ * @param string $public
+ * @return string
+ */
 function ms_key_fingerprint(string $public): string {
     return trim(chunk_split(strtoupper(substr(hash('sha256', $public), 0, 20)), 4, ' '));
 }
 
-/** Wrap a payload in a signed envelope. */
+/**
+ * Wrap a payload in a signed envelope.
+ *
+ * @param array $payload
+ * @param array $opts
+ * @return array
+ */
 function ms_sign_envelope(array $payload, array $opts): array {
     $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     $env = ['format' => 'site-shield-signed/1', 'alg' => 'none', 'payload' => base64_encode((string) $json)];
@@ -3109,8 +5176,10 @@ function ms_verify_envelope($env, ?string $pinned): array {
     }
     $key = base64_decode((string) ($env['key'] ?? ''), true);
     $sig = base64_decode((string) ($env['sig'] ?? ''), true);
-    if ($key === false || $sig === false || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES
-            || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES) {
+    if (
+        $key === false || $sig === false || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES
+            || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES
+    ) {
         return $out;
     }
     $out['key'] = base64_encode($key);
@@ -3156,14 +5225,20 @@ function ms_unsafe_install(): ?string {
     return null;
 }
 
-/** Remove secrets from text before it goes into a report. */
+/**
+ * Remove secrets from text before it goes into a report.
+ *
+ * @param string $s
+ * @return string
+ */
 function ms_redact(string $s): string {
     $s = preg_replace(
+        // phpcs:ignore moodle.Files.LineLength -- pattern kept on one line so it can be reviewed.
         '/((?:pass(?:word|wd)?|secret|token|api[_-]?key|private[_-]?key|dbpass|sesskey)\s*(?:[\'"]\s*\]?)?\s*(?:=>|=|:)\s*[\'"]?)([^\'"\s,;]{3,})/i',
         '$1[redacted]',
         $s
     ) ?? $s;
-    // Long random-looking strings are keys or tokens: keep only a short prefix. File names
+    // Long random-looking strings are keys or tokens: keep only a short prefix. File names.
     // (which follow "/", "_", "." or "-") are left alone so evidence still points somewhere.
     $s = preg_replace_callback('/(?<![\/_.\-A-Za-z0-9])[A-Za-z0-9+]{32,}={0,2}(?![A-Za-z0-9_.\-\/])/', function ($m) {
         $v = $m[0];
@@ -3175,56 +5250,402 @@ function ms_redact(string $s): string {
     return $s;
 }
 
-// ---------------------------------------------------------------------------
-// Baseline / watch (continuous monitoring)
-// ---------------------------------------------------------------------------
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
+// Site enrolment: the paths root acts on come from root, not from config.php.
+
+/** Folders that are never a Moodle code folder or moodledata, and never get a recursive chown. */
+
+/**
+ * Folders that are never a Moodle code folder or moodledata, and never get a recursive chown.
+ */
+const MS_SYSTEM_DIRS = ['/', '/bin', '/boot', '/dev', '/etc', '/home', '/lib', '/lib32', '/lib64', '/libx32', '/media', '/mnt',
+    '/opt', '/proc', '/root', '/run', '/sbin', '/snap', '/srv', '/sys', '/tmp', '/usr', '/var', '/var/backups', '/var/cache',
+    '/var/lib', '/var/local', '/var/log', '/var/mail', '/var/opt', '/var/run', '/var/spool', '/var/tmp', '/var/www'];
+
+/**
+ * Trees nothing of Moodle's may live in.
+ */
+const MS_SYSTEM_TREES = ['/bin/', '/boot/', '/dev/', '/etc/', '/lib/', '/lib32/', '/lib64/', '/libx32/', '/proc/', '/root/',
+    '/run/', '/sbin/', '/sys/', '/usr/', '/var/lib/site-shield/', '/var/log/', '/var/spool/'];
+
+/**
+ * Why a path is not safe for root to act on, or null when it is.
+ *
+ * Root writes these paths into shell scripts and service files, and changes owners below them,
+ * so they must be plain absolute paths outside the system folders.
+ *
+ * @param string $path
+ * @param string $what what the path is, for the message
+ * @return string|null
+ */
+function ms_path_problem(string $path, string $what): ?string {
+    if ($path === '') {
+        return $what . ' is not known';
+    }
+    if (!preg_match('#^/[A-Za-z0-9._/@+-]*$#', $path) || strlen($path) > 255) {
+        return $what . ' contains characters Site Shield does not accept in a path (only letters, digits and . _ / @ + -)';
+    }
+    if (preg_match('#(^|/)\.\.?(/|$)|//#', $path)) {
+        return $what . ' is not a plain path (it contains . or .. or //)';
+    }
+    $p = rtrim($path, '/');
+    if (in_array($p === '' ? '/' : $p, MS_SYSTEM_DIRS, true)) {
+        return $what . ' is a system folder (' . ($p === '' ? '/' : $p) . ')';
+    }
+    foreach (MS_SYSTEM_TREES as $tree) {
+        if (ms_starts($p . '/', $tree)) {
+            return $what . ' is inside a system folder (' . rtrim($tree, '/') . ')';
+        }
+    }
+    return null;
+}
+
+/**
+ * Whether a user name is safe to write into a script.
+ *
+ * @param string $user
+ * @return bool
+ */
+function ms_valid_user(string $user): bool {
+    return (bool) preg_match('/^[a-z_][a-z0-9_.-]{0,31}$/i', $user) && $user !== 'root';
+}
+
+/**
+ * The id that binds a signed report to one site: its code folder and its moodledata.
+ *
+ * The plugin computes the same id from its own paths and refuses a report made for another site.
+ *
+ * @param string $root real path of the folder with config.php
+ * @param string $dataroot real path of moodledata
+ * @return string
+ */
+function ms_site_id(string $root, string $dataroot): string {
+    return substr(hash('sha256', "site-shield-site/1\n" . rtrim($root, '/') . "\n" . rtrim($dataroot, '/')), 0, 32);
+}
+
+/**
+ * The site id for a Moodle as the engine sees it.
+ *
+ * @param MS_Moodle $m
+ * @return string
+ */
+function ms_site_id_for(MS_Moodle $m): string {
+    $dr = $m->dataroot();
+    return ms_site_id($m->root, (realpath($dr) ?: $dr));
+}
+
+/**
+ * Root-owned file that records a site's paths.
+ *
+ * @param array $opts
+ * @param string $root
+ * @return string
+ */
+function ms_site_file(array $opts, string $root): string {
+    return ms_key_dir($opts) . '/sites.d/' . substr(hash('sha256', rtrim($root, '/')), 0, 16) . '.json';
+}
+
+/**
+ * Whether a file or folder may be trusted by the user running the engine: owned by that user,
+ * not a link, and not writable by group or others.
+ *
+ * @param string $path
+ * @return bool
+ */
+function ms_owned_safely(string $path): bool {
+    $st = @lstat($path);
+    if (!$st || is_link($path)) {
+        return false;
+    }
+    $uid = function_exists('posix_geteuid') ? posix_geteuid() : $st['uid'];
+    return $st['uid'] === $uid && !($st['mode'] & 0022);
+}
+
+/**
+ * Load the enrolment for this site, if there is one, and make the engine use its paths.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @return array|null the site record
+ */
+function ms_load_site(MS_Moodle $m, array $opts): ?array {
+    $file = ms_site_file($opts, $m->root);
+    if (!is_file($file)) {
+        return null;
+    }
+    if (!ms_owned_safely($file) || !ms_owned_safely(dirname($file))) {
+        MS_CLI::say('Ignoring ' . $file . ': it must be owned by this user and writable by nobody else.');
+        return null;
+    }
+    $site = json_decode((string) file_get_contents($file), true);
+    if (
+        !is_array($site) || ($site['format'] ?? '') !== 'site-shield-site/1' || ($site['root'] ?? '') !== $m->root
+            || ms_path_problem((string) ($site['dataroot'] ?? ''), 'moodledata') !== null
+    ) {
+        MS_CLI::say('Ignoring ' . $file . ': it is not a Site Shield site file for ' . $m->root . '.');
+        return null;
+    }
+    $m->enrolled = $site;
+    return $site;
+}
+
+/**
+ * Record a site's paths in a root-owned file. Run once, at install, by root.
+ *
+ * The moodledata path comes from --dataroot when given. Otherwise config.php is read, but only accepted
+ * when it sets $CFG->dataroot once, plainly, and contains nothing that could make the real value differ.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @return array [bool ok, string message]
+ */
+function ms_enroll(MS_Moodle $m, array $opts): array {
+    if (($p = ms_path_problem($m->root, 'The Moodle folder')) !== null) {
+        return [false, $p . '.'];
+    }
+    $given = is_string($opts['dataroot'] ?? null) ? (rtrim($opts['dataroot'], '/') ?: '/') : '';
+    if ($given === '') {
+        $uncertain = $m->uncertain_keys();
+        if (isset($uncertain['dataroot']) || $m->cfgdynamic) {
+            return [false, 'config.php does not set $CFG->dataroot in a way Site Shield can be sure of ('
+                . (
+                    $uncertain['dataroot'] ?? implode(', ', $m->cfgdynamic)
+                ) . '). Check it yourself and pass --dataroot=/path/to/moodledata.'];
+        }
+        $given = rtrim((string) ($m->cfg['dataroot'] ?? ''), '/');
+    }
+    $real = realpath($given);
+    if ($real === false || !is_dir($real) || is_link($given)) {
+        return [false, 'moodledata ' . $given . ' is not an existing folder.'];
+    }
+    if (($p = ms_path_problem($real, 'moodledata')) !== null) {
+        return [false, $p . '.'];
+    }
+    if (ms_starts($real . '/', $m->root . '/') || ms_starts($m->root . '/', $real . '/')) {
+        return [false, 'moodledata and the Moodle code folder must not contain each other.'];
+    }
+    if (!is_dir($real . '/filedir') && empty($opts['dataroot'])) {
+        return [false, $real . ' does not look like moodledata (it has no filedir folder). Pass --dataroot to confirm it.'];
+    }
+    $webuser = is_string($opts['webuser'] ?? null) ? $opts['webuser'] : ms_web_user($m);
+    if (!ms_valid_user($webuser)) {
+        return [false, 'The web server user "' . $webuser . '" is not a plain user name. Pass --webuser=NAME.'];
+    }
+    $www = (string) ($m->cfg['wwwroot'] ?? '');
+    $site = [
+        'format' => 'site-shield-site/1',
+        'root' => $m->root,
+        'dataroot' => $real,
+        'webuser' => $webuser,
+        'wwwroot' => preg_match('#^https?://[A-Za-z0-9.:/_~%-]+$#', $www) ? $www : '',
+        'enrolled' => time(),
+    ];
+    if (!empty($opts['email'])) {
+        if (!filter_var($opts['email'], FILTER_VALIDATE_EMAIL) || preg_match('/[\r\n]/', (string) $opts['email'])) {
+            return [false, 'The alert e-mail address is not valid.'];
+        }
+        $site['email'] = (string) $opts['email'];
+    }
+    if (!empty($opts['webhook'])) {
+        if (!preg_match('#^https://[^\s\'"]+$#', (string) $opts['webhook'])) {
+            return [false, 'The alert webhook must be an https:// address.'];
+        }
+        $site['webhook'] = (string) $opts['webhook'];
+    }
+    $dir = dirname(ms_site_file($opts, $m->root));
+    if (!ms_secure_dir(ms_key_dir($opts), 0700) || !ms_secure_dir($dir, 0700)) {
+        return [false, 'Could not create ' . $dir . ' safely (it must be owned by this user and writable by nobody else).'];
+    }
+    $file = ms_site_file($opts, $m->root);
+    if (!ms_atomic_write($file, (string) json_encode($site, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n", 0600)) {
+        return [false, 'Could not write ' . $file . '.'];
+    }
+    $m->enrolled = $site;
+    return [true, 'Enrolled ' . $m->root . ' (moodledata ' . $real . ', web user ' . $webuser . ') in ' . $file . '.'];
+}
+
+/**
+ * Create a folder (and its parents) that only the engine's user can change, refusing links and folders
+ * owned by someone else at every level.
+ *
+ * @param string $dir absolute path
+ * @param int $mode mode for the last folder
+ * @return bool
+ */
+function ms_secure_dir(string $dir, int $mode): bool {
+    if ($dir === '' || $dir[0] !== '/') {
+        return false;
+    }
+    $path = '';
+    foreach (array_values(array_filter(explode('/', $dir), 'strlen')) as $part) {
+        $path .= '/' . $part;
+        if (!file_exists($path) && !is_link($path) && !@mkdir($path, 0700)) {
+            return false;
+        }
+        $st = @lstat($path);
+        if (!$st || is_link($path) || !is_dir($path)) {
+            return false;
+        }
+        // Every level must belong to root or to us. Nobody else may write to it, except a sticky.
+        // Root-owned folder such as /tmp, where others cannot rename or remove what is ours.
+        $uid = function_exists('posix_geteuid') ? posix_geteuid() : $st['uid'];
+        if ($st['uid'] !== 0 && $st['uid'] !== $uid) {
+            return false;
+        }
+        if (($st['mode'] & 0022) && !($st['uid'] === 0 && ($st['mode'] & 01000) && $path !== $dir)) {
+            return false;
+        }
+    }
+    if (!ms_owned_safely($dir)) {
+        return false;
+    }
+    return @chmod($dir, $mode);
+}
+
+/**
+ * Where root publishes reports for the dashboard: root-owned, readable, outside moodledata.
+ */
+const MS_PUBLISH_ROOT = '/var/lib/site-shield/reports';
+
+/**
+ * The folder a site's reports are published to.
+ *
+ * Root publishes into a root-owned folder that the web server can read but not change. A copy of the
+ * engine run as another user (for testing) publishes into moodledata/siteshield, as before.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @return string
+ */
+function ms_publish_dir(MS_Moodle $m, array $opts): string {
+    if (ms_is_root() || !empty($opts['publish-root'])) {
+        $base = rtrim((string) ($opts['publish-root'] ?? MS_PUBLISH_ROOT), '/');
+        return $base . '/' . ms_site_id_for($m);
+    }
+    return $m->dataroot() . '/siteshield';
+}
+
+// This file is part of Moodle - https://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+
+// Baseline / watch (continuous monitoring).
+
+/**
+ * Where the baseline for a site is kept. Root keeps it in a root-owned folder.
+ *
+ * @param array $opts
+ * @param MS_Moodle $m
+ * @return string
+ */
 function ms_state_file(array $opts, MS_Moodle $m): string {
-    $dir = $opts['state'] ?? (ms_is_root() ? '/var/lib/site-shield' : (getenv('HOME') ?: sys_get_temp_dir()) . '/.site-shield');
-    @mkdir($dir, 0700, true);
+    if (isset($opts['state'])) {
+        $dir = rtrim((string) $opts['state'], '/');
+        @mkdir($dir, 0700, true);
+    } else if (ms_is_root()) {
+        $dir = '/var/lib/site-shield';
+        ms_secure_dir($dir, 0711); // Traversable, so the web server can reach its published reports below.
+    } else {
+        $dir = (getenv('HOME') ?: sys_get_temp_dir()) . '/.site-shield';
+        @mkdir($dir, 0700, true);
+    }
     return $dir . '/baseline-' . substr(sha1($m->root), 0, 10) . '.json';
 }
 
+/**
+ * Record the state that watch compares against.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @return array
+ */
 function ms_snapshot(MS_Moodle $m, array $opts): array {
     ms_offline(!empty($opts['offline']));
-    $snap = ['time' => time(), 'root' => $m->root, 'release' => $m->release, 'code' => [], 'data' => [], 'admins' => [], 'plugins' => [], 'cron' => [], 'config' => ''];
+    $snap = [
+        'time' => time(),
+        'root' => $m->root,
+        'release' => $m->release,
+        'code' => [],
+        'data' => [],
+        'admins' => [],
+        'plugins' => [],
+        'cron' => [],
+        'config' => '',
+    ];
     $dr = realpath($m->dataroot()) ?: '';
-    foreach (ms_walk($m->root, array_filter([$dr, $m->root . '/.git', $m->root . '/node_modules'])) as $f) {
+    foreach (ms_walk($m->root, array_filter([ms_dataroot_skip($m), $m->root . '/.git', $m->root . '/node_modules'])) as $f) {
         if (ms_is_php_like($f) || ms_head($f, 4) === "\x7fELF") {
-            $snap['code'][ms_rel($f, $m->root)] = @sha1_file($f) ?: '';
+            $snap['code'][ms_rel($f, $m->root)] = ms_fingerprint($f);
         }
     }
     if ($dr && is_dir($dr)) {
         foreach (ms_walk($dr, [$dr . '/filedir', $dr . '/trashdir', $dr . '/sessions', $dr . '/cache/cachestore_file']) as $f) {
             $rel = ms_rel($f, $dr);
             if (ms_starts($rel, 'localcache/mustache/')) {
-                continue; // rebuilt constantly; still scanned by "check"
+                continue; // Rebuilt constantly; still scanned by "check".
             }
             if (ms_is_php_like($f) || ms_head($f, 4) === "\x7fELF") {
-                $snap['data'][$rel] = @sha1_file($f) ?: '';
+                $snap['data'][$rel] = ms_fingerprint($f);
             }
         }
     }
-    $snap['config'] = sha1($m->configText);
+    $snap['config'] = sha1($m->configtext);
     $snap['plugins'] = array_keys($m->plugins());
     $r = new MS_Report();
     $db = MS_DB::connect($m, $r);
     if ($db) {
         $ids = array_filter(array_map('intval', explode(',', (string) $db->config('siteadmins'))));
-        $snap['admins'] = $ids ? array_column($db->all('SELECT username FROM {user} WHERE id IN (' . implode(',', $ids) . ')'), 'username') : [];
+        $rows = $ids ? $db->all('SELECT id, username FROM {user} WHERE id IN (' . implode(',', $ids) . ')') : [];
+        $snap['admins'] = array_column($rows, 'username');
+        $snap['adminids'] = array_column($rows, 'id', 'username');
         sort($snap['admins']);
     }
-    foreach (array_merge(['/etc/crontab'], glob('/etc/cron.d/*') ?: [], glob('/var/spool/cron/crontabs/*') ?: [], glob('/var/spool/cron/*') ?: []) as $c) {
+    foreach (
+        array_merge(
+            ['/etc/crontab'],
+            glob('/etc/cron.d/*') ?: [],
+            glob('/var/spool/cron/crontabs/*') ?: [],
+            glob('/var/spool/cron/*') ?: []
+        ) as $c
+    ) {
         if (is_file($c) && is_readable($c)) {
             $snap['cron'][$c] = sha1_file($c);
         }
     }
     // Server configuration attackers change to keep access: SSH, the web server and PHP.
     $snap['sys'] = [];
-    $sysglobs = ['/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d/*', '/root/.ssh/authorized_keys', '/etc/sudoers', '/etc/sudoers.d/*',
-        '/etc/pam.d/su', '/etc/pam.d/sshd', '/etc/ld.so.preload', '/etc/nginx/nginx.conf', '/etc/nginx/conf.d/*', '/etc/nginx/sites-enabled/*',
+    $sysglobs = ['/etc/ssh/sshd_config', '/etc/ssh/sshd_config.d/*', '/root/.ssh/authorized_keys', '/etc/sudoers',
+        '/etc/sudoers.d/*',
+        '/etc/pam.d/su', '/etc/pam.d/sshd', '/etc/ld.so.preload', '/etc/nginx/nginx.conf', '/etc/nginx/conf.d/*',
+        '/etc/nginx/sites-enabled/*',
         '/etc/apache2/apache2.conf', '/etc/apache2/conf-enabled/*', '/etc/apache2/sites-enabled/*', '/etc/httpd/conf/httpd.conf',
-        '/etc/httpd/conf.d/*', '/etc/php/*/*/php.ini', '/etc/php/*/*/conf.d/*', '/etc/php/*/fpm/pool.d/*', '/etc/php.ini', '/etc/php.d/*',
+        '/etc/httpd/conf.d/*', '/etc/php/*/*/php.ini', '/etc/php/*/*/conf.d/*', '/etc/php/*/fpm/pool.d/*', '/etc/php.ini',
+        '/etc/php.d/*',
         '/etc/systemd/system/*.service', '/etc/systemd/system/*.timer'];
     foreach ($sysglobs as $g) {
         foreach (glob($g) ?: [] as $f) {
@@ -3242,6 +5663,13 @@ function ms_snapshot(MS_Moodle $m, array $opts): array {
     return $snap;
 }
 
+/**
+ * Compare the site with the recorded baseline and report changes.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param MS_Report $r
+ */
 function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
     ms_offline(!empty($opts['offline']));
     $sf = ms_state_file($opts, $m);
@@ -3250,6 +5678,16 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
         return;
     }
     $old = json_decode((string) file_get_contents($sf), true);
+    if (!is_array($old) || !isset($old['code'], $old['data'], $old['release'])) {
+        $r->add(
+            'high',
+            'Watch',
+            'The baseline file cannot be read',
+            $sf . ' is damaged or was replaced.',
+            'Find out who changed it, run "site-shield check", then record a new baseline.'
+        );
+        return;
+    }
     $new = ms_snapshot($m, $opts);
     $upgraded = $old['release'] !== $new['release'];
     // Many files changing or vanishing at once outside an upgrade: ransomware, a wiper or a bad deploy.
@@ -3258,19 +5696,34 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
         $churn += $old['code'][$rel] !== $h ? 1 : 0;
     }
     if (!$upgraded && $churn >= 200) {
-        $r->add('critical', 'Watch', $churn . ' code files changed or deleted since the baseline',
+        $r->add(
+            'critical',
+            'Watch',
+            $churn . ' code files changed or deleted since the baseline',
             'This many changes outside an upgrade is what ransomware, a wiper or a hijacked deployment looks like.',
-            'Check the server now. Restore from a clean backup if you did not make these changes.');
+            'Check the server now. Restore from a clean backup if you did not make these changes.'
+        );
     }
     $gone = array_keys(array_diff_key($old['code'], $new['code']));
     if ($gone && !$upgraded && $churn < 200) {
-        $r->add('medium', 'Watch', count($gone) . ' code file(s) deleted since the baseline', '', 'Confirm the deletions were intended.',
-            array_slice($gone, 0, 30));
+        $r->add(
+            'medium',
+            'Watch',
+            count($gone) . ' code file(s) deleted since the baseline',
+            '',
+            'Confirm the deletions were intended.',
+            array_slice($gone, 0, 30)
+        );
     }
     foreach ($new['sys'] ?? [] as $f => $h) {
         if (isset($old['sys']) && ($old['sys'][$f] ?? null) !== $h) {
-            $r->add('high', 'Watch', (isset($old['sys'][$f]) ? 'Server configuration changed: ' : 'New server configuration file: ') . $f,
-                'SSH, web server, PHP and service settings are changed by attackers to keep access.', 'Confirm the change was yours.');
+            $r->add(
+                'high',
+                'Watch',
+                (isset($old['sys'][$f]) ? 'Server configuration changed: ' : 'New server configuration file: ') . $f,
+                'SSH, web server, PHP and service settings are changed by attackers to keep access.',
+                'Confirm the change was yours.'
+            );
         }
     }
     foreach (['code' => 'Moodle code', 'data' => 'moodledata'] as $k => $label) {
@@ -3288,11 +5741,17 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
             foreach ($regen as $rel) {
                 $hits = ms_scan_file($base . '/' . $rel, ['critical', 'high']);
                 if ($hits) {
-                    $r->add('critical', 'Watch', 'Moodle cache file contains webshell code: ' . $rel,
+                    $r->add(
+                        'critical',
+                        'Watch',
+                        'Moodle cache file contains webshell code: ' . $rel,
                         'Moodle writes this file itself, but it now holds patterns used by backdoors.',
-                        'Purge all caches, then find out how the code got there.', array_map(function ($h) {
+                        'Purge all caches, then find out how the code got there.',
+                        array_map(function ($h) {
                             return $h[2] . ' — ' . $h[3];
-                        }, $hits));
+                        },
+                        $hits)
+                    );
                 }
             }
             $added = array_diff_key($added, array_flip($regen));
@@ -3305,17 +5764,29 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
                 $plain[] = $rel;
                 continue;
             }
-            $r->add('critical', 'Watch', 'New file in ' . $label . ': ' . $rel, 'It contains webshell patterns.', 'Check who added it.',
+            $r->add(
+                'critical',
+                'Watch',
+                'New file in ' . $label . ': ' . $rel,
+                'It contains webshell patterns.',
+                'Check who added it.',
                 array_map(function ($h) {
                     return $h[2] . ' — ' . $h[3];
-                }, $hits));
+                },
+                $hits)
+            );
         }
         // New files without webshell patterns: one finding per file while there are few, one summary when there are many.
         $sev = $k === 'data' ? 'high' : ($upgraded ? 'info' : 'high');
         if (count($plain) > 5) {
-            $r->add($sev, 'Watch', count($plain) . ' new files in ' . $label,
+            $r->add(
+                $sev,
+                'Watch',
+                count($plain) . ' new files in ' . $label,
                 'Usually a plugin install or deployment. Backdoors also arrive as new files.',
-                'Confirm you added them, then record a new baseline.', array_slice($plain, 0, 40));
+                'Confirm you added them, then record a new baseline.',
+                array_slice($plain, 0, 40)
+            );
         } else {
             foreach ($plain as $rel) {
                 $r->add($sev, 'Watch', 'New file in ' . $label . ': ' . $rel, '', 'Check who added it.');
@@ -3323,14 +5794,27 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
         }
         if ($changed) {
             $sevc = $upgraded ? 'info' : 'high';
-            $r->add($sevc, 'Watch', count($changed) . ' file(s) changed in ' . $label, $upgraded ? 'Moodle was upgraded since the baseline; run "baseline" again once checked.' : 'Nobody should change code outside an upgrade.', 'Review the changes.', array_slice($changed, 0, 30));
+            $r->add(
+                $sevc,
+                'Watch',
+                count($changed) . ' file(s) changed in ' . $label,
+                $upgraded ? 'Moodle was upgraded since the baseline; run "baseline" again once checked.'
+                    : 'Nobody should change code outside an upgrade.',
+                'Review the changes.',
+                array_slice($changed, 0, 30)
+            );
         }
     }
     if ($new['config'] !== $old['config']) {
         $r->add('high', 'Watch', 'config.php changed', '', 'Review config.php.');
     }
-    $na = array_diff($new['admins'], $old['admins']);
+    $na = array_diff($new['admins'], $old['admins'] ?? []);
     if ($na) {
+        foreach ($na as $u) {
+            if (isset($new['adminids'][$u])) {
+                $r->user((int) $new['adminids'][$u], (string) $u);
+            }
+        }
         $r->add('critical', 'Watch', 'New site administrator(s): ' . implode(', ', $na), '', 'Confirm or remove immediately.');
     }
     $np = array_diff($new['plugins'], $old['plugins']);
@@ -3339,7 +5823,13 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
     }
     foreach ($new['cron'] as $f => $h) {
         if (($old['cron'][$f] ?? null) !== $h) {
-            $r->add('high', 'Watch', (isset($old['cron'][$f]) ? 'Changed: ' : 'New: ') . $f, 'Scheduled tasks and the web user\'s start-up files are where backdoors re-install themselves.', 'Review the file.');
+            $r->add(
+                'high',
+                'Watch',
+                (isset($old['cron'][$f]) ? 'Changed: ' : 'New: ') . $f,
+                'Scheduled tasks and the web user\'s start-up files are where backdoors re-install themselves.',
+                'Review the file.'
+            );
         }
     }
     // Fast host checks every run.
@@ -3353,38 +5843,82 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
     }
 }
 
+/**
+ * Alert root's own channels (e-mail, webhook) about critical and high findings.
+ *
+ * This is the channel an attacker on the web server cannot silence: the Moodle dashboard is a convenience,
+ * this is the alarm. A problem is sent when it first appears, and again once a day while it stays open.
+ *
+ * @param MS_Report $r
+ * @param array $opts
+ * @param MS_Moodle $m
+ * @return void
+ */
 function ms_alert(MS_Report $r, array $opts, MS_Moodle $m): void {
-    $c = $r->counts();
-    if ($c['critical'] + $c['high'] === 0) {
+    $email = (string) ($opts['email'] ?? ($m->enrolled['email'] ?? ''));
+    $hook = (string) ($opts['webhook'] ?? ($m->enrolled['webhook'] ?? ''));
+    if ($email === '' && $hook === '') {
         return;
     }
-    $host = gethostname();
-    $subject = '[Site Shield] ' . $r->verdict() . ' on ' . $host . ' (' . $c['critical'] . ' critical, ' . $c['high'] . ' high)';
-    $body = ms_render_text($r, false);
-    if (!empty($opts['email']) && filter_var($opts['email'], FILTER_VALIDATE_EMAIL)) {
-        @mail($opts['email'], $subject, $body);
+    $serious = array_values(array_filter($r->sorted(), function ($f) {
+        return in_array($f['severity'], ['critical', 'high'], true);
+    }));
+    $statefile = dirname(ms_state_file($opts, $m)) . '/alerts-' . substr(sha1($m->root), 0, 10) . '.json';
+    $state = is_file($statefile) && !is_link($statefile) ? (json_decode((string) file_get_contents($statefile), true) ?: []) : [];
+    $ids = array_column($serious, 'id');
+    sort($ids);
+    $known = $state['ids'] ?? [];
+    $new = array_diff($ids, $known);
+    if (!$serious || (!$new && time() - (int) ($state['time'] ?? 0) < 86400)) {
+        if (!$serious && $known) {
+            ms_atomic_write($statefile, (string) json_encode(['ids' => [], 'time' => 0]), 0600);
+        }
+        return;
     }
-    if (!empty($opts['webhook']) && function_exists('curl_init') && ms_starts($opts['webhook'], 'https://')) {
-        $ch = curl_init($opts['webhook']);
+    $c = $r->counts();
+    $host = (string) gethostname();
+    $subject = '[Site Shield] ' . $r->verdict() . ' on ' . $host . ' (' . $c['critical'] . ' critical, ' . $c['high'] . ' high)';
+    $subject = preg_replace('/[\r\n]+/', ' ', $subject);
+    if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        @mail($email, $subject, ms_render_text($r, false));
+    }
+    if ($hook !== '' && function_exists('curl_init') && ms_starts($hook, 'https://')) {
+        $items = array_map(function ($f) {
+            return ['severity' => $f['severity'], 'area' => $f['area'], 'title' => $f['title'], 'fix' => $f['fix']];
+        }, $serious);
+        $ch = curl_init($hook);
         curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS => json_encode(['text' => $subject, 'host' => $host, 'site' => $m->root, 'findings' => array_values(array_filter($r->sorted(), function ($f) {
-                return in_array($f['severity'], ['critical', 'high'], true);
-            }))])]);
+            CURLOPT_POSTFIELDS => json_encode(['text' => $subject, 'host' => $host, 'site' => $m->root, 'findings' => $items])]);
         curl_exec($ch);
         curl_close($ch);
     }
+    ms_atomic_write($statefile, (string) json_encode(['ids' => $ids, 'time' => time()]), 0600);
 }
 
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
+// Rendering.
 
+/**
+ * The report as terminal text.
+ *
+ * @param MS_Report $r
+ * @param bool $color
+ * @return string
+ */
 function ms_render_text(MS_Report $r, bool $color = true): string {
     $c = $r->counts();
     $o = "\nSite Shield " . MS_VERSION . " — " . ($r->meta['site'] ?? '') . "\n";
     $o .= str_repeat('─', 72) . "\n";
-    $o .= sprintf("Verdict: %s   Score: %d/100   Critical %d · High %d · Medium %d · Low %d\n", $r->verdict(), $r->score(), $c['critical'], $c['high'], $c['medium'], $c['low']);
+    $o .= sprintf(
+        "Verdict: %s   Score: %d/100   Critical %d · High %d · Medium %d · Low %d\n",
+        $r->verdict(),
+        $r->score(),
+        $c['critical'],
+        $c['high'],
+        $c['medium'],
+        $c['low']
+    );
     $o .= str_repeat('─', 72) . "\n";
     foreach ($r->sorted() as $f) {
         if ($f['severity'] === 'pass') {
@@ -3423,10 +5957,22 @@ function ms_render_text(MS_Report $r, bool $color = true): string {
     return $o . "\n";
 }
 
+/**
+ * Escape text for HTML.
+ *
+ * @param string $s
+ * @return string
+ */
 function ms_h(string $s): string {
     return htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
 }
 
+/**
+ * The report as a standalone HTML page.
+ *
+ * @param MS_Report $r
+ * @return string
+ */
 function ms_render_html(MS_Report $r): string {
     $c = $r->counts();
     $score = $r->score();
@@ -3446,24 +5992,43 @@ function ms_render_html(MS_Report $r): string {
                 return '<li><code>' . ms_h($e) . '</code></li>';
             }, array_slice($f['evidence'], 0, 40))) . '</ul>';
         }
-        $body = ($f['detail'] ? '<p>' . ms_h($f['detail']) . '</p>' : '') . $ev . ($f['fix'] ? '<div class="fix"><span>How to fix</span>' . ms_h($f['fix']) . '</div>' : '');
+        $body = ($f['detail'] ? '<p>' . ms_h($f['detail']) . '</p>' : '') . $ev . (
+            $f['fix'] ? '<div class="fix"><span>How to fix</span>' . ms_h($f['fix']) . '</div>' : ''
+        );
         $open = in_array($f['severity'], ['critical', 'high'], true) ? ' open' : '';
-        $rows .= '<details class="f s-' . $f['severity'] . '" data-sev="' . $f['severity'] . '"' . $open . '><summary><span class="pill">' . ($f['severity'] === 'pass' ? 'OK' : ucfirst($f['severity'])) . '</span><span class="t">' . ms_h($f['title']) . '</span><span class="a">' . ms_h($f['area']) . '</span></summary>' . ($body ? '<div class="b">' . $body . '</div>' : '') . '</details>';
+        $rows .= '<details class="f s-' . $f['severity'] . '" data-sev="' . $f['severity'] . '"' . $open
+            . '><summary><span class="pill">' . (
+            $f['severity'] === 'pass' ? 'OK' : ucfirst($f['severity'])
+        ) . '</span><span class="t">' . ms_h($f['title']) . '</span><span class="a">' . ms_h($f['area']) . '</span></summary>' . (
+            $body ? '<div class="b">' . $body . '</div>' : ''
+        ) . '</details>';
     }
     $notes = $r->notes ? '<section class="card notes"><h2>Notes</h2><ul>' . implode('', array_map(function ($n) {
         return '<li>' . ms_h($n) . '</li>';
     }, $r->notes)) . '</ul></section>' : '';
     $meta = '';
-    foreach (['moodle_release' => 'Moodle', 'php' => 'Scanner PHP', 'host' => 'Server', 'web_user' => 'Web user', 'code_files' => 'Code files checked'] as $k => $label) {
+    foreach (
+        [
+            'moodle_release' => 'Moodle',
+            'php' => 'Scanner PHP',
+            'host' => 'Server',
+            'web_user' => 'Web user',
+            'code_files' => 'Code files checked',
+        ] as $k => $label
+    ) {
         if (isset($r->meta[$k])) {
             $meta .= '<div><dt>' . $label . '</dt><dd>' . ms_h((string) $r->meta[$k]) . '</dd></div>';
         }
     }
     $tiles = '';
-    foreach (['critical' => 'Critical', 'high' => 'High', 'medium' => 'Medium', 'low' => 'Low', 'pass' => 'Passed'] as $k => $label) {
-        $tiles .= '<button class="tile k-' . $k . '" data-filter="' . $k . '"><span class="n">' . $c[$k] . '</span><span class="l">' . $label . '</span></button>';
+    foreach (
+        ['critical' => 'Critical', 'high' => 'High', 'medium' => 'Medium', 'low' => 'Low', 'pass' => 'Passed'] as $k => $label
+    ) {
+        $tiles .= '<button class="tile k-' . $k . '" data-filter="' . $k . '"><span class="n">' . $c[$k]
+            . '</span><span class="l">' . $label . '</span></button>';
     }
     $ver = MS_VERSION;
+    // phpcs:disable moodle.Files.LineLength -- generated config or page text, kept as written.
     return <<<HTML
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3506,12 +6071,14 @@ $notes
 document.querySelectorAll('.tile').forEach(function(t){t.addEventListener('click',function(){var on=t.classList.toggle('on');document.querySelectorAll('.tile').forEach(function(o){if(o!==t)o.classList.remove('on')});var k=t.dataset.filter;document.querySelectorAll('details.f').forEach(function(d){d.hidden=on&&d.dataset.sev!==k})})});
 </script></body></html>
 HTML;
+    // phpcs:enable moodle.Files.LineLength
 }
 
-// ---------------------------------------------------------------------------
-// Main
-// ---------------------------------------------------------------------------
+// Main.
 
+/**
+ * Print the command line help.
+ */
 function ms_help(): void {
     $v = MS_VERSION;
     echo <<<TXT
@@ -3524,6 +6091,9 @@ Commands
               config.php, permissions, code integrity, plugins, moodledata, settings.
   harden      Write a hardening kit (php.ini, nginx/Apache, ModSecurity, config.php,
               permission scripts, egress firewall, monitoring timer) to --out.
+  enroll      Record this site's paths in a root-owned file (run once, as root, at
+              install). Root never takes moodledata from config.php after this.
+  key         Show the report signing key's fingerprint, to confirm it in Moodle.
   baseline    Record the current state (run after a clean "check").
   watch       Compare with the baseline and alert on new PHP files, admins, plugins,
               cron jobs. Run every 15 minutes from systemd or cron.
@@ -3541,22 +6111,30 @@ Options
   --skip=a,b           Skip parts: php,host,logs,version,config,perms,integrity,data,db,web
   --format=text|json   Output format on stdout (default text).
   --html=FILE          Also write a shareable HTML report.
-  --publish            Save the result into moodledata/siteshield/ so the Site Shield
-                       dashboard in Moodle shows this root-level server scan.
+  --publish            Save the signed result in /var/lib/site-shield/reports/<site>/
+                       so the Site Shield dashboard in Moodle shows this server scan.
+  --dataroot=PATH      enroll: moodledata, if config.php cannot be read with certainty.
+  --webuser=NAME       enroll: the user the web server runs as, if not detected.
   --out=DIR            Where "harden" writes the kit (default ./site-shield-hardening).
-  --email=ADDR         watch: email alerts (uses the server's mail()).
-  --webhook=URL        watch: POST JSON alerts (Slack/Teams/Discord-compatible "text").
+  --email=ADDR         check, watch: e-mail alerts (uses the server's mail()). Saved by
+                       enroll, so cron lines do not need it.
+  --webhook=URL        check, watch: POST JSON alerts (Slack/Teams/Discord "text").
   --no-color, --quiet
 
 Exit codes: 0 nothing above low · 1 high/medium findings · 2 critical findings · 3 error.
 Run as root for full coverage. Site Shield never runs your site's code and never writes
-to your site or database.
+to your site, its moodledata or its database. Root's e-mail or webhook alert is the
+trusted channel: someone who controls the web server can also control the dashboard.
 
 TXT;
 }
 
 /**
  * Run the full check and return the report. Also used by the Site Shield Moodle plugin.
+ *
+ * @param MS_Moodle|null $m
+ * @param array $opts
+ * @return MS_Report
  */
 function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
     ms_offline(!empty($opts['offline']));
@@ -3570,9 +6148,14 @@ function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
     if ($m) {
         $r->meta['site'] = ($m->cfg['wwwroot'] ?? '') . ' (' . $m->root . ')';
         $r->meta['web_user'] = ms_web_user($m);
+        ms_check_enrolment($r, $m);
     } else {
         $r->meta['site'] = 'no Moodle found';
-        $r->note('No Moodle installation found' . (isset($opts['moodle']) ? ' at ' . $opts['moodle'] : '') . '. Only server checks were run. Pass --moodle=/path/to/moodle.');
+        $r->note(
+            'No Moodle installation found' . (
+                isset($opts['moodle']) ? ' at ' . $opts['moodle'] : ''
+            ) . '. Only server checks were run. Pass --moodle=/path/to/moodle.'
+        );
     }
     if (!isset($skip['php'])) {
         ms_check_php($r);
@@ -3618,23 +6201,104 @@ function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
 }
 
 /**
+ * Report on how root knows this site's paths.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @return void
+ */
+function ms_check_enrolment(MS_Report $r, MS_Moodle $m): void {
+    if (!ms_is_root() || defined('SITESHIELD_LIBRARY')) {
+        return;
+    }
+    if ($m->enrolled === null) {
+        $r->add(
+            'high',
+            'Site Shield',
+            'Root is reading this site\'s paths from config.php',
+            'config.php can often be changed by the web server, so it must not decide where root looks or writes. '
+            . 'Until the site is enrolled, root does not publish reports for the dashboard.',
+            'Run once as root: site-shield enroll --moodle=' . $m->root . ' --email=you@example.com'
+        );
+        return;
+    }
+    $cfgdr = rtrim((string) ($m->cfg['dataroot'] ?? ''), '/');
+    $real = $cfgdr === '' ? '' : (realpath($cfgdr) ?: $cfgdr);
+    if ($real !== '' && $real !== $m->enrolled['dataroot']) {
+        $r->add(
+            'critical',
+            'Moodle config',
+            'config.php now points moodledata somewhere else',
+            'Root enrolled ' . $m->enrolled['dataroot'] . ' as moodledata, but config.php now says ' . $cfgdr . '. '
+            . 'Moving moodledata is rare; changing it in config.php is a way to hide files from scans.',
+            'If you moved moodledata yourself, enroll again with --dataroot. Otherwise treat config.php as tampered with.'
+        );
+    }
+}
+
+/**
+ * Areas whose findings describe the whole server rather than this site.
+ */
+const MS_HOST_AREAS = ['Logs', 'Backdoors'];
+
+/**
+ * What the web tier is allowed to see of a report. Host-wide evidence (other sites' log lines, process
+ * arguments, cron lines) stays with root and goes out only through root's own alerts.
+ *
+ * @param array $payload
+ * @return array
+ */
+function ms_scope_for_dashboard(array $payload): array {
+    foreach ($payload['findings'] as &$f) {
+        if (in_array($f['area'], MS_HOST_AREAS, true) && $f['severity'] !== 'pass' && $f['evidence']) {
+            $f['evidence'] = [
+                'Server-wide details are kept on the server. Run "site-shield check" as root, or read root\'s alert e-mail.',
+            ];
+        }
+    }
+    unset($f);
+    unset($payload['meta']['root']);
+    return $payload;
+}
+
+/**
  * Save a signed server scan (or heartbeat) where the Site Shield plugin's dashboard can read it.
- * Moodle can read it but cannot forge it: only root holds the signing key.
+ *
+ * Root writes into a root-owned folder (/var/lib/site-shield/reports/<site>), never into moodledata,
+ * which the web server controls. The signed payload names its kind and the site it belongs to, so a
+ * heartbeat cannot stand in for a scan, and one site's report cannot stand in for another's.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param string $name server-report.json or heartbeat.json
+ * @return bool
  */
 function ms_publish(MS_Report $r, MS_Moodle $m, array $opts, string $name = 'server-report.json'): bool {
-    $data = $m->dataroot();
-    if ($data === '' || !is_dir($data)) {
+    if ($m->dataroot() === '') {
         return false;
     }
-    $dir = $data . '/siteshield';
-    if (!ms_safe_mkdir($dir, 0755)) {
-        MS_CLI::say('Not publishing: ' . $dir . ' is not a normal folder.');
+    $dir = ms_publish_dir($m, $opts);
+    if (ms_is_root() || !empty($opts['publish-root'])) {
+        if (ms_is_root() && $m->enrolled === null && empty($opts['publish-root'])) {
+            MS_CLI::say('Not publishing: root has not enrolled this site. Run once: site-shield enroll --moodle=' . $m->root);
+            return false;
+        }
+        $base = dirname($dir);
+        $ok = ms_secure_dir(dirname($base), 0711) && ms_secure_dir($base, 0711) && ms_secure_dir($dir, 0755);
+    } else {
+        $ok = $m->dataroot() !== '' && is_dir($m->dataroot()) && ms_safe_mkdir($dir, 0755);
+    }
+    if (!$ok) {
+        MS_CLI::say('Not publishing: ' . $dir . ' could not be created safely.');
         return false;
     }
     $payload = ms_report_array($r);
     $payload['kind'] = $name === 'heartbeat.json' ? 'heartbeat' : 'check';
+    $payload['site'] = ms_site_id_for($m);
     $payload['meta']['time'] = (int) ($payload['meta']['time'] ?? time());
     $payload['engine'] = ['version' => MS_VERSION, 'sha256' => (string) @hash_file('sha256', __FILE__)];
+    $payload = ms_scope_for_dashboard($payload);
     $env = ms_sign_envelope($payload, $opts);
     if ($env['alg'] !== 'ed25519') {
         MS_CLI::say('Warning: the report is not signed (PHP sodium is missing or the key folder is not usable).');
@@ -3647,10 +6311,31 @@ function ms_publish(MS_Report $r, MS_Moodle $m, array $opts, string $name = 'ser
     return true;
 }
 
+/**
+ * The report as an array for JSON output.
+ *
+ * @param MS_Report $r
+ * @return array
+ */
 function ms_report_array(MS_Report $r): array {
-    return ['scanner' => 'site-shield', 'version' => MS_VERSION, 'verdict' => $r->verdict(), 'score' => $r->score(), 'counts' => $r->counts(), 'meta' => $r->meta, 'findings' => $r->sorted(), 'notes' => $r->notes];
+    return [
+        'scanner' => 'site-shield',
+        'version' => MS_VERSION,
+        'verdict' => $r->verdict(),
+        'score' => $r->score(),
+        'counts' => $r->counts(),
+        'meta' => $r->meta,
+        'findings' => $r->sorted(),
+        'notes' => $r->notes,
+    ];
 }
 
+/**
+ * Run the command line and return the exit code.
+ *
+ * @param array $argv
+ * @return int
+ */
 function ms_main(array $argv): int {
     [$cmd, $opts] = ms_parse_args($argv);
     MS_CLI::$format = ($opts['format'] ?? 'text') === 'json' ? 'json' : 'text';
@@ -3673,6 +6358,9 @@ function ms_main(array $argv): int {
     }
     $root = MS_Moodle::locate(is_string($opts['moodle'] ?? null) ? $opts['moodle'] : null);
     $m = $root ? new MS_Moodle($root) : null;
+    if ($m) {
+        ms_load_site($m, $opts);
+    }
     $r = new MS_Report();
     $r->meta['host'] = gethostname();
     $r->meta['php'] = PHP_VERSION;
@@ -3680,6 +6368,23 @@ function ms_main(array $argv): int {
     $skip = array_flip(array_map('trim', explode(',', (string) ($opts['skip'] ?? ''))));
 
     switch ($cmd) {
+        case 'enroll':
+            if (!$m) {
+                fwrite(STDERR, "Could not find Moodle. Pass --moodle=/path/to/moodle\n");
+                return 3;
+            }
+            if (!ms_is_root() && empty($opts['keys'])) {
+                fwrite(STDERR, "Run enroll as root, so the site file belongs to root.\n");
+                return 3;
+            }
+            [$ok, $msg] = ms_enroll($m, $opts);
+            fwrite($ok ? STDOUT : STDERR, $msg . "\n");
+            if ($ok) {
+                echo 'Site id for the dashboard: ' . ms_site_id_for($m) . "\n";
+                echo 'Reports will be published to ' . ms_publish_dir($m, $opts) . "\n";
+            }
+            return $ok ? 0 : 3;
+
         case 'harden':
             if (!$m) {
                 fwrite(STDERR, "Could not find Moodle. Pass --moodle=/path/to/moodle\n");
@@ -3700,7 +6405,8 @@ function ms_main(array $argv): int {
                 $chk = ms_run_check($m, ['skip' => 'logs,web,php'] + $opts);
                 MS_CLI::$quiet = !empty($opts['quiet']);
                 if ($chk->counts()['critical'] > 0) {
-                    fwrite(STDERR, "Not saving a baseline: this site has critical findings, and a baseline would treat them as normal.\n" .
+                    fwrite(STDERR, "Not saving a baseline: this site has critical findings, and a baseline would treat them as "
+                        . "normal.\n" .
                         "Run \"check\", fix what it reports, then try again (or add --accept-risk if you are certain).\n");
                     return 2;
                 }
@@ -3711,7 +6417,8 @@ function ms_main(array $argv): int {
                 fwrite(STDERR, "Could not write $sf\n");
                 return 3;
             }
-            echo 'Baseline saved: ' . count($snap['code']) . ' code files, ' . count($snap['data']) . ' moodledata scripts, ' . count($snap['admins']) . ' admins, ' . count($snap['plugins']) . " plugins → $sf\n";
+            echo 'Baseline saved: ' . count($snap['code']) . ' code files, ' . count($snap['data']) . ' moodledata scripts, '
+                . count($snap['admins']) . ' admins, ' . count($snap['plugins']) . " plugins → $sf\n";
             return 0;
 
         case 'watch':
@@ -3720,6 +6427,8 @@ function ms_main(array $argv): int {
                 return 3;
             }
             $r->meta['site'] = $m->root;
+            $r->meta['time'] = time();
+            ms_check_enrolment($r, $m);
             ms_watch($m, $opts, $r);
             ms_alert($r, $opts, $m);
             if (!empty($opts['publish'])) {
@@ -3740,6 +6449,9 @@ function ms_main(array $argv): int {
         case 'check':
         case 'scan':
             $r = ms_run_check($m, $opts);
+            if ($m) {
+                ms_alert($r, $opts, $m);
+            }
             if (!empty($opts['publish']) && $m && $m->dataroot()) {
                 ms_publish($r, $m, $opts);
             }

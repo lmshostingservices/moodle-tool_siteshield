@@ -38,14 +38,16 @@ if ($hassiteconfig) {
     $ADMIN->add('security', $settings);
 
     if ($ADMIN->fulltree) {
-        $settings->add(new admin_setting_configselect(
+        // Every setting that weakens Site Shield needs a fresh sign-in to change, and all admins are told.
+        // To lock them completely, set them in config.php: $CFG->forced_plugin_settings['tool_siteshield'].
+        $settings->add(new \tool_siteshield\admin\setting_select(
             'tool_siteshield/reauthminutes',
             get_string('settings_reauth', 'tool_siteshield'),
             get_string('settings_reauth_desc', 'tool_siteshield'),
             \tool_siteshield\local\stepup::DEFAULT_MINUTES,
             \tool_siteshield\local\stepup::choices()
         ));
-        $settings->add(new admin_setting_configtext(
+        $settings->add(new \tool_siteshield\admin\setting_text(
             'tool_siteshield/serverkey',
             get_string('settings_serverkey', 'tool_siteshield'),
             get_string('settings_serverkey_desc', 'tool_siteshield'),
@@ -53,20 +55,19 @@ if ($hassiteconfig) {
             '/^([A-Za-z0-9+\/]{43}=)?$/',
             60
         ));
-        $settings->add(new admin_setting_configcheckbox(
+        $settings->add(new \tool_siteshield\admin\setting_checkbox(
             'tool_siteshield/notifyadmins',
             get_string('settings_notifyadmins', 'tool_siteshield'),
             get_string('settings_notifyadmins_desc', 'tool_siteshield'),
             1
         ));
-        $settings->add(new admin_setting_configtext(
+        $settings->add(new \tool_siteshield\admin\setting_webhook(
             'tool_siteshield/webhook',
             get_string('settings_webhook', 'tool_siteshield'),
             get_string('settings_webhook_desc', 'tool_siteshield'),
-            '',
-            PARAM_URL
+            ''
         ));
-        $settings->add(new admin_setting_configcheckbox(
+        $settings->add(new \tool_siteshield\admin\setting_checkbox(
             'tool_siteshield/online',
             get_string('settings_online', 'tool_siteshield'),
             get_string('settings_online_desc', 'tool_siteshield'),

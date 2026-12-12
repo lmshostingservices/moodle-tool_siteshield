@@ -321,14 +321,19 @@ class dashboard {
 
     /**
      * Commands that install a root-owned copy of the engine, outside Moodle, and run it.
-     * Root never runs the copy inside the plugin: the web server may be able to change that one.
+     *
+     * Root never runs the copy inside the plugin, and never trusts a hash this page shows: someone who can
+     * change the plugin's files can change this page too. The engine comes from the GitHub release, and its
+     * SHA-256 is checked against the one on the release page.
      *
      * @return string
      */
     public static function root_install(): string {
-        $sha = hash_file('sha256', engine::path());
-        return 'sudo install -o root -g root -m 0700 ' . engine::path() . ' ' . self::ROOT_ENGINE . "\n" .
-            'echo "' . $sha . '  ' . self::ROOT_ENGINE . '" | sha256sum -c -' . "\n" .
+        $tmp = '/tmp/site-shield.php';
+        return 'curl -fsSLo ' . $tmp . ' ' . \tool_siteshield\local\release::engine_url() . "\n" .
+            'sha256sum ' . $tmp . '   # must match the SHA-256 on ' . \tool_siteshield\local\release::release_url() . "\n" .
+            'sudo install -o root -g root -m 0700 ' . $tmp . ' ' . self::ROOT_ENGINE . "\n" .
+            'sudo php ' . self::ROOT_ENGINE . ' enroll --moodle=' . self::moodle_root() . ' --email=you@example.com' . "\n" .
             self::root_command() . "\n" .
             'sudo php ' . self::ROOT_ENGINE . ' key';
     }
@@ -526,7 +531,12 @@ class dashboard {
             'rootcommand' => self::root_command(),
             'rootinstall' => self::root_install(),
             'cronline' => '17 3 * * * root ' . preg_replace('/^sudo /', '', self::root_command()) . ' --quiet' . "\n" .
-                '*/15 * * * * root php ' . self::ROOT_ENGINE . ' watch --moodle=' . self::moodle_root() . ' --publish --quiet',
+                '*/15 * * * * root php ' . self::ROOT_ENGINE . ' watch --moodle=' . self::moodle_root()
+                    . ' --publish --quiet' . "\n" .
+                '# Alerts go to the e-mail saved by "enroll". Add --email=... or --webhook=https://... to change it.',
+            'releaseurl' => \tool_siteshield\local\release::release_url(),
+            'enginechanged' => !\tool_siteshield\local\release::engine_matches(),
+            'candidate' => serverlink::read()['candidate'],
             'clibaseline' => 'sudo -u ' . self::web_user() . ' php ' . \core_component::get_component_directory('tool_siteshield') .
                 '/cli/baseline.php',
             'fingerprint' => serverlink::read()['fingerprint'],

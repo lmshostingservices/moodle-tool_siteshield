@@ -113,11 +113,31 @@ class stepup {
             unset($SESSION->tool_siteshield_fails);
             return true;
         }
+        // A wrong password here counts like a failed sign-in: it is logged, and it counts towards
+        // Moodle's account lockout, so this form cannot be used to guess the password.
+        self::record_failure($record);
         $SESSION->tool_siteshield_fails = (int) ($SESSION->tool_siteshield_fails ?? 0) + 1;
         if ($SESSION->tool_siteshield_fails >= self::MAX_FAILS) {
             self::reauthenticate(new \moodle_url('/admin/tool/siteshield/index.php'));
         }
         return false;
+    }
+
+    /**
+     * Log a wrong step-up password as a failed sign-in and count it towards the account lockout.
+     *
+     * @param \stdClass $user
+     * @return void
+     */
+    protected static function record_failure(\stdClass $user): void {
+        global $CFG;
+        require_once($CFG->libdir . '/authlib.php');
+        $event = \core\event\user_login_failed::create([
+            'userid' => $user->id,
+            'other' => ['username' => $user->username, 'reason' => AUTH_LOGIN_FAILED],
+        ]);
+        $event->trigger();
+        login_attempt_failed($user);
     }
 
     /**

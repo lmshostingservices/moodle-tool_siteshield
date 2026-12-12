@@ -21,13 +21,15 @@ use core_privacy\local\request\approved_contextlist;
 use core_privacy\local\request\approved_userlist;
 use core_privacy\local\request\contextlist;
 use core_privacy\local\request\userlist;
+use core_privacy\local\request\writer;
 
 /**
- * Privacy provider. Site Shield stores technical scan results about the site, not about users.
+ * Privacy provider.
  *
- * Findings can name site administrator accounts (for example "new administrator: jsmith"), so the scan table is
- * declared. The results are not linked to any user id, so there is nothing to export or delete per user. They are
- * deleted automatically after the newest 60 of each kind.
+ * Site Shield stores technical scan results about the site. Some findings name accounts: new site
+ * administrators, owners of administrator web service tokens, and the last IP address an administrator
+ * signed in from. Every stored scan that names an account is linked to it in tool_siteshield_user, so the
+ * account's data can be exported, and erased by replacing the name and IP address in the stored findings.
  *
  * @package    tool_siteshield
  * @copyright  2026 LMS Hosting Services <https://lms-labs.com>
@@ -37,6 +39,9 @@ class provider implements
     \core_privacy\local\metadata\provider,
     \core_privacy\local\request\core_userlist_provider,
     \core_privacy\local\request\plugin\provider {
+    /** @var string what a name is replaced with when it is erased */
+    const ERASED = '[erased account]';
+
     /**
      * Describe stored data.
      *
@@ -48,6 +53,11 @@ class provider implements
             'data' => 'privacy:metadata:scan:data',
             'timecreated' => 'privacy:metadata:scan:timecreated',
         ], 'privacy:metadata:scan');
+        $collection->add_database_table('tool_siteshield_user', [
+            'userid' => 'privacy:metadata:user:userid',
+            'username' => 'privacy:metadata:user:username',
+            'ip' => 'privacy:metadata:user:ip',
+        ], 'privacy:metadata:user');
         $collection->add_external_location_link(
             'webhook',
             ['findings' => 'privacy:metadata:webhook:findings'],
@@ -57,52 +67,157 @@ class provider implements
     }
 
     /**
-     * Scan results are not linked to users, so no context holds data for a user.
+     * Scans are site-wide, so the data is in the system context.
      *
      * @param int $userid
      * @return contextlist
      */
     public static function get_contexts_for_userid(int $userid): contextlist {
-        return new contextlist();
+        $list = new contextlist();
+        $list->add_from_sql(
+            'SELECT ctx.id FROM {context} ctx WHERE ctx.contextlevel = :level
+                AND EXISTS (SELECT 1 FROM {tool_siteshield_user} u WHERE u.userid = :userid)',
+            ['level' => CONTEXT_SYSTEM, 'userid' => $userid]
+        );
+        return $list;
     }
 
     /**
-     * Scan results are not linked to users, so no users are added.
+     * Accounts named in stored scans.
      *
      * @param userlist $userlist
      */
     public static function get_users_in_context(userlist $userlist) {
+        if ($userlist->get_context()->contextlevel != CONTEXT_SYSTEM) {
+            return;
+        }
+        $userlist->add_from_sql('userid', 'SELECT userid FROM {tool_siteshield_user}', []);
     }
 
     /**
-     * Nothing to export: scan results are not linked to users.
+     * Export the findings that name the account.
      *
      * @param approved_contextlist $contextlist
      */
     public static function export_user_data(approved_contextlist $contextlist) {
+        global $DB;
+        if (!self::has_system($contextlist->get_contextids())) {
+            return;
+        }
+        $userid = $contextlist->get_user()->id;
+        $refs = $DB->get_records('tool_siteshield_user', ['userid' => $userid], 'scanid');
+        $out = [];
+        foreach ($refs as $ref) {
+            $scan = $DB->get_record('tool_siteshield_scan', ['id' => $ref->scanid]);
+            if (!$scan) {
+                continue;
+            }
+            $data = json_decode($scan->data, true) ?: [];
+            $lines = [];
+            foreach ($data['findings'] ?? [] as $f) {
+                $text = json_encode([$f['title'] ?? '', $f['evidence'] ?? []]);
+                if ($ref->username !== '' && strpos((string) $text, $ref->username) !== false) {
+                    $lines[] = (object) ['title' => $f['title'] ?? '', 'evidence' => array_values(array_filter(
+                        (array) ($f['evidence'] ?? []),
+                        function ($e) use ($ref) {
+                            return is_string($e) && strpos($e, $ref->username) !== false;
+                        }
+                    ))];
+                }
+            }
+            $out[] = (object) [
+                'scan' => $scan->kind,
+                'time' => \core_privacy\local\request\transform::datetime($scan->timecreated),
+                'username' => $ref->username,
+                'ip' => $ref->ip,
+                'findings' => $lines,
+            ];
+        }
+        if ($out) {
+            writer::with_context(\context_system::instance())->export_data(
+                [get_string('pluginname', 'tool_siteshield')],
+                (object) ['scans' => $out]
+            );
+        }
     }
 
     /**
-     * Nothing to delete per context: scan results describe the site and are pruned automatically.
+     * Erase every account named in stored scans.
      *
      * @param \context $context
      */
     public static function delete_data_for_all_users_in_context(\context $context) {
+        global $DB;
+        if ($context->contextlevel != CONTEXT_SYSTEM) {
+            return;
+        }
+        foreach ($DB->get_fieldset_sql('SELECT DISTINCT userid FROM {tool_siteshield_user}') as $userid) {
+            self::erase((int) $userid);
+        }
     }
 
     /**
-     * Nothing to delete for a user: scan results are not linked to users.
+     * Erase one account from stored scans.
      *
      * @param approved_contextlist $contextlist
      */
     public static function delete_data_for_user(approved_contextlist $contextlist) {
+        if (self::has_system($contextlist->get_contextids())) {
+            self::erase((int) $contextlist->get_user()->id);
+        }
     }
 
     /**
-     * Nothing to delete for these users: scan results are not linked to users.
+     * Erase these accounts from stored scans.
      *
      * @param approved_userlist $userlist
      */
     public static function delete_data_for_users(approved_userlist $userlist) {
+        if ($userlist->get_context()->contextlevel != CONTEXT_SYSTEM) {
+            return;
+        }
+        foreach ($userlist->get_userids() as $userid) {
+            self::erase((int) $userid);
+        }
+    }
+
+    /**
+     * Whether the system context is among these contexts.
+     *
+     * @param array $ids
+     * @return bool
+     */
+    protected static function has_system(array $ids): bool {
+        return in_array(\context_system::instance()->id, array_map('intval', $ids), true);
+    }
+
+    /**
+     * Replace an account's name and IP address in every stored scan that names it, then drop the links.
+     *
+     * @param int $userid
+     * @return void
+     */
+    protected static function erase(int $userid): void {
+        global $DB;
+        $refs = $DB->get_records('tool_siteshield_user', ['userid' => $userid]);
+        foreach ($refs as $ref) {
+            $scan = $DB->get_record('tool_siteshield_scan', ['id' => $ref->scanid]);
+            if ($scan) {
+                $data = json_decode($scan->data, true) ?: [];
+                // Whole names only: erasing "admin" must not turn "administrator" into nonsense.
+                $patterns = [];
+                foreach (array_filter([(string) $ref->username, (string) $ref->ip], 'strlen') as $word) {
+                    $patterns[] = '/(?<![A-Za-z0-9_.@-])' . preg_quote($word, '/') . '(?![A-Za-z0-9_@-])/u';
+                }
+                array_walk_recursive($data, function (&$v) use ($patterns) {
+                    if (is_string($v) && $patterns) {
+                        $v = preg_replace($patterns, self::ERASED, $v) ?? $v;
+                    }
+                });
+                unset($data['meta']['userrefs'][$userid]);
+                $DB->set_field('tool_siteshield_scan', 'data', json_encode($data, JSON_UNESCAPED_SLASHES), ['id' => $scan->id]);
+            }
+        }
+        $DB->delete_records('tool_siteshield_user', ['userid' => $userid]);
     }
 }

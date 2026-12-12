@@ -14,4 +14,4 @@ Only the latest release receives security fixes.
 
 ## Verifying a download
 
-Each GitHub release lists the SHA-256 of its ZIP. The Monitoring page shows the SHA-256 of the engine you are about to install as root; check it before running it.
+Each GitHub release lists the SHA-256 of its plugin ZIP and of the root engine (`lib/engine/site-shield.php`). Install the engine as root only from the release on GitHub, and check its SHA-256 against the release page before running it: the copy inside your Moodle folder may have been changed by anyone who controls the web server. The Monitoring page warns when the plugin's own copy differs from the released engine.

@@ -47,6 +47,17 @@ class store {
             'low' => (int) ($c['low'] ?? 0),
             'data' => json_encode($report, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
         ]);
+        // Accounts the scan names (new administrators, token owners), so a privacy request can find them.
+        foreach ($report['meta']['userrefs'] ?? [] as $ref) {
+            if (!empty($ref['id']) && isset($ref['username'])) {
+                $DB->insert_record('tool_siteshield_user', (object) [
+                    'scanid' => $id,
+                    'userid' => (int) $ref['id'],
+                    'username' => \core_text::substr((string) $ref['username'], 0, 100),
+                    'ip' => \core_text::substr((string) ($ref['ip'] ?? ''), 0, 45),
+                ]);
+            }
+        }
         // Keep the table small.
         $old = array_keys($DB->get_records_sql(
             'SELECT id FROM {tool_siteshield_scan} WHERE kind = ? ORDER BY timecreated DESC, id DESC',
@@ -55,6 +66,7 @@ class store {
             1000
         ));
         if ($old) {
+            $DB->delete_records_list('tool_siteshield_user', 'scanid', $old);
             $DB->delete_records_list('tool_siteshield_scan', 'id', $old);
         }
         return $id;

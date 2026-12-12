@@ -25,7 +25,8 @@
         "history": [{"when": "today", "score": 80, "height": 80, "serious": 0, "tone": "success"}], "hashistory": true,
         "notify": true, "webhook": false, "canmanage": true, "sesskey": "abc", "actionurl": "#", "settingsurl": "#",
         "rootcommand": "sudo php site-shield.php check --publish", "cronline": "17 3 * * * root php ...",
-        "rootinstall": "sudo install ...", "clibaseline": "php cli/baseline.php", "fingerprint": "4838 9512 3C7C 1E19 0341", "pinned": "today"
+        "rootinstall": "sudo install ...", "clibaseline": "php cli/baseline.php", "fingerprint": "4838 9512 3C7C 1E19 0341", "pinned": "today",
+        "candidate": "", "releaseurl": "https://github.com/example/releases/tag/v1.0.3", "enginechanged": false
     }
 }}
 <div class="tss-grid">
@@ -51,6 +52,10 @@
             <h3><i class="fa-solid fa-server" aria-hidden="true"></i> {{#str}} monitor_root, tool_siteshield {{/str}}</h3>
             <p class="tss-muted">{{#str}} monitor_root_desc, tool_siteshield {{/str}}</p>
             <h4>{{#str}} monitor_root_install, tool_siteshield {{/str}}</h4>
+            <p class="tss-muted">{{#str}} monitor_root_install_desc, tool_siteshield, {{releaseurl}} {{/str}}</p>
+            {{#enginechanged}}
+            <div class="alert alert-warning mds-alert" role="alert">{{#str}} monitor_engine_changed, tool_siteshield {{/str}}</div>
+            {{/enginechanged}}
             <pre class="tss-wrap" tabindex="0">{{rootinstall}}</pre>
             <h4>{{#str}} monitor_root_schedule, tool_siteshield {{/str}}</h4>
             <pre class="tss-wrap" tabindex="0">{{cronline}}</pre>
@@ -66,7 +71,21 @@
             </form>
             {{/canmanage}}
             {{/fingerprint}}
-            {{^fingerprint}}<p class="tss-muted">{{#str}} monitor_key_none, tool_siteshield {{/str}}</p>{{/fingerprint}}
+            {{^fingerprint}}
+            {{#candidate}}
+            <p><code class="tss-fingerprint">{{candidate}}</code></p>
+            <p class="tss-muted">{{#str}} monitor_key_candidate, tool_siteshield {{/str}}</p>
+            {{#canmanage}}
+            <form method="post" action="{{actionurl}}" class="tss-inline-form">
+                <input type="hidden" name="sesskey" value="{{sesskey}}">
+                <input type="hidden" name="action" value="pin">
+                <input type="hidden" name="fingerprint" value="{{candidate}}">
+                <button type="submit" class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-md"><i class="fa-solid fa-key" aria-hidden="true"></i>{{#str}} monitor_pin, tool_siteshield {{/str}}</button>
+            </form>
+            {{/canmanage}}
+            {{/candidate}}
+            {{^candidate}}<p class="tss-muted">{{#str}} monitor_key_none, tool_siteshield {{/str}}</p>{{/candidate}}
+            {{/fingerprint}}
         </div>
     </section>
     <aside class="tss-col-side">

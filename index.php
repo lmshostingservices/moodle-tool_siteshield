@@ -104,6 +104,15 @@ if ($action !== '') {
             \core\output\notification::NOTIFY_SUCCESS
         );
     }
+    if ($action === 'pin') {
+        $ok = \tool_siteshield\local\serverlink::pin(required_param('fingerprint', PARAM_TEXT));
+        redirect(
+            dashboard::url('monitor'),
+            get_string($ok ? 'monitor_pinned' : 'monitor_pin_changed', 'tool_siteshield'),
+            null,
+            $ok ? \core\output\notification::NOTIFY_SUCCESS : \core\output\notification::NOTIFY_ERROR
+        );
+    }
     if ($action === 'unpin') {
         \tool_siteshield\local\serverlink::unpin();
         redirect(

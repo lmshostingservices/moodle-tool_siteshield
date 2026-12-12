@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.3] - 2026-12-12
+
+Security release: fixes every issue from an independent review of 1.0.2 (1 critical, 7 high, 8 medium, 9 low). 1.0.2 was never served to clients. Upgrade, then reinstall the root engine from the GitHub release and run `enroll` once (the Monitoring page shows the commands), and confirm the server key on the Monitoring page.
+
+- Root no longer trusts `config.php`. A new `enroll` command records the site's paths and alert address in a root-only file, and every root action uses those. The hardening scripts check their paths before they change anything, and refuse system folders.
+- Server reports are signed for one site and one kind (daily check or heartbeat), so a heartbeat can no longer stand in for the daily report, and one site's report is refused by another. An administrator must confirm the server key before Moodle accepts any report.
+- Root publishes to `/var/lib/site-shield/reports/`, which the web server can read but not change, and never writes into moodledata. Only this site's findings are published.
+- `config.php` code the engine cannot read with certainty (dynamic values, extra includes, `eval`) is reported instead of trusted.
+- Root follows no symbolic links when it scans, and runs no PHP binary that is not owned by root.
+- Changing Site Shield's settings now needs the same fresh sign-in as its findings, and every change is messaged to all administrators. Webhooks must use https and the URL is stored as a secret.
+- The watch baseline is checked: a missing or changed baseline raises a high finding instead of being recorded again.
+- The root engine sends its own de-duplicated e-mail and webhook alerts, repeated daily while a problem is open.
+- Core and add-on comparisons now work inside Moodle without a shell (ZIP download, size limits, moodle.org MD5 check), and the standard plugin list comes from the clean copy.
+- A file that cannot be scanned is reported, not treated as clean. Wrong step-up passwords are logged and count toward account lockout.
+- Privacy: scans that name an account are linked to it, so they can be exported and erased.
+- The engine now passes Moodle's coding standards and is checked by CI like the rest of the plugin. CI actions are pinned to commit SHAs.
+
 ## [1.0.2] - 2026-12-12
 
 Fixes for false alarms found while filming the tutorial. There is nothing to do after upgrading. If you run the root engine, install the new copy from the Monitoring page.

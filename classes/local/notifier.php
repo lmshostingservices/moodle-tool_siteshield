@@ -41,7 +41,8 @@ class notifier {
         $new = [];
         $keep = [];
         foreach ($serious as $f) {
-            $key = sha1($f['severity'] . '|' . $f['title']);
+            // The engine gives each problem a stable id (titles with counts change; evidence changes matter).
+            $key = (string) ($f['id'] ?? sha1($f['severity'] . '|' . $f['title']));
             $keep[$key] = $seen[$key] ?? time();
             if (!isset($seen[$key])) {
                 $new[] = $f;
@@ -61,9 +62,43 @@ class notifier {
         }
         $hook = trim((string) get_config('tool_siteshield', 'webhook'));
         if ($hook !== '' && strpos($hook, 'https://') === 0) {
-            self::webhook($hook, $new);
+            $names = array_column($report['meta']['userrefs'] ?? [], 'username');
+            self::webhook($hook, $new, $names);
         }
         return count($new);
+    }
+
+    /**
+     * Tell every site administrator that a Site Shield setting was changed, and by whom.
+     *
+     * @param string $setting the setting's visible name
+     * @return void
+     */
+    public static function setting_changed(string $setting): void {
+        global $SITE, $USER;
+        $a = (object) [
+            'setting' => $setting,
+            'user' => fullname($USER) . ' (' . $USER->username . ')',
+            'ip' => getremoteaddr(),
+            'site' => format_string($SITE->fullname),
+            'url' => (new \moodle_url('/admin/settings.php', ['section' => 'tool_siteshield_settings']))->out(false),
+        ];
+        foreach (get_admins() as $admin) {
+            $msg = new \core\message\message();
+            $msg->component = 'tool_siteshield';
+            $msg->name = 'alert';
+            $msg->userfrom = \core_user::get_noreply_user();
+            $msg->userto = $admin;
+            $msg->subject = get_string('setting_changed_subject', 'tool_siteshield', $a);
+            $msg->fullmessage = get_string('setting_changed_body', 'tool_siteshield', $a);
+            $msg->fullmessageformat = FORMAT_PLAIN;
+            $msg->fullmessagehtml = '';
+            $msg->smallmessage = $msg->subject;
+            $msg->notification = 1;
+            $msg->contexturl = $a->url;
+            $msg->contexturlname = get_string('settings_page', 'tool_siteshield');
+            message_send($msg);
+        }
     }
 
     /**
@@ -108,17 +143,24 @@ class notifier {
      *
      * @param string $url
      * @param array $findings
+     * @param string[] $names account names to keep out of the message
      * @return void
      */
-    protected static function webhook(string $url, array $findings): void {
+    protected static function webhook(string $url, array $findings, array $names = []): void {
         global $CFG, $SITE;
         require_once($CFG->libdir . '/filelib.php');
         $lines = [];
         $items = [];
         foreach (array_slice($findings, 0, 10) as $f) {
-            $lines[] = '[' . strtoupper($f['severity']) . '] ' . $f['title'];
-            // Only the severity and title leave the site: evidence can name accounts and paths.
-            $items[] = ['severity' => $f['severity'], 'title' => $f['title']];
+            // Only the severity and title leave the site, and account names are taken out of the title.
+            $title = $f['title'];
+            foreach (array_filter($names, 'strlen') as $name) {
+                $pattern = '/(?<![A-Za-z0-9_.@-])' . preg_quote($name, '/') . '(?![A-Za-z0-9_@-])/u';
+                $title = preg_replace($pattern, '[account]', $title)
+                    ?? $title;
+            }
+            $lines[] = '[' . strtoupper($f['severity']) . '] ' . $title;
+            $items[] = ['severity' => $f['severity'], 'title' => $title];
         }
         $a = (object) ['count' => count($findings), 'site' => format_string($SITE->fullname)];
         $payload = [
