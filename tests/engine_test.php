@@ -117,4 +117,41 @@ final class engine_test extends \advanced_testcase {
         $this->assertNull(\tool_siteshield\engine\ms_http_get('https://download.moodle.org/api/1.3/pluglist.php'));
         \tool_siteshield\engine\ms_offline(false);
     }
+
+    /**
+     * Every plugin, subplugins included, is found in the folder Moodle itself uses for it.
+     */
+    public function test_plugin_folders_match_moodle(): void {
+        global $CFG;
+        $root = !empty($CFG->root) ? $CFG->root : $CFG->dirroot;
+        $site = new \tool_siteshield\engine\MS_Moodle($root);
+        $found = $site->plugins();
+        $checked = 0;
+        foreach (\core_component::get_plugin_types() as $type => $typedir) {
+            foreach (\core_component::get_plugin_list($type) as $name => $dir) {
+                $comp = $type . '_' . $name;
+                $this->assertArrayHasKey($comp, $found, $comp);
+                $this->assertSame(realpath($dir), realpath($found[$comp]['dir']), $comp);
+                $checked++;
+            }
+        }
+        $this->assertGreaterThan(300, $checked);
+    }
+
+    /**
+     * In a shared temp area, a folder this account owns but cannot open is still reported as a gap.
+     */
+    public function test_shared_temp_own_folder_is_gap(): void {
+        if (!function_exists('posix_geteuid') || posix_geteuid() === 0) {
+            $this->markTestSkipped('Needs posix and a non-root account.');
+        }
+        $dir = make_request_directory();
+        mkdir($dir . '/locked');
+        chmod($dir . '/locked', 0);
+        \tool_siteshield\engine\ms_gap(null, true);
+        iterator_to_array(\tool_siteshield\engine\ms_walk($dir, [], false, true));
+        $gaps = \tool_siteshield\engine\ms_gap(null, true);
+        chmod($dir . '/locked', 0700);
+        $this->assertSame(['Folder could not be opened: ' . $dir . '/locked'], $gaps);
+    }
 }

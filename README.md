@@ -22,7 +22,7 @@ It is free, uses no AI and sends nothing to LMS Labs. Everything is checked on y
 3. On the *Monitoring* page, follow the commands to install the server engine as root. They download the engine from this release on GitHub, not from the plugin folder (the web server may be able to change that copy):
 
 ```
-curl -fsSLo /tmp/site-shield.php https://raw.githubusercontent.com/lmshostingservices/moodle-tool_siteshield/v1.1.0/lib/engine/site-shield.php
+curl -fsSLo /tmp/site-shield.php https://raw.githubusercontent.com/lmshostingservices/moodle-tool_siteshield/v1.1.1/lib/engine/site-shield.php
 sha256sum /tmp/site-shield.php   # must match the SHA-256 on the GitHub release page
 sudo install -o root -g root -m 0700 /tmp/site-shield.php /usr/local/sbin/site-shield
 sudo php /usr/local/sbin/site-shield enroll --moodle=/path/to/moodle --dataroot=/path/to/moodledata --webuser=www-data --email=you@example.com

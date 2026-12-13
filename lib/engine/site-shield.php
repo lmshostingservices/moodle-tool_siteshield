@@ -63,7 +63,7 @@ if (!defined('SITESHIELD_LIBRARY')) {
 /**
  * Engine release.
  */
-const MS_VERSION = '1.1.0';
+const MS_VERSION = '1.1.1';
 /**
  * Date the signatures and release data were last updated.
  */
@@ -454,15 +454,22 @@ function ms_http_get(string $url, int $timeout = 30, ?string $saveto = null): ?s
  * @param string $dir
  * @param array $skipdirs
  * @param bool $followlinks
+ * @param bool $shared a shared temp area: folders of other accounts that cannot be opened are skipped quietly
  * @return \Generator
  */
-function ms_walk(string $dir, array $skipdirs = [], bool $followlinks = false): \Generator {
+function ms_walk(string $dir, array $skipdirs = [], bool $followlinks = false, bool $shared = false): \Generator {
     $stack = [$dir];
     while ($stack) {
         $d = array_pop($stack);
         $h = @opendir($d);
         if (!$h) {
-            ms_gap('Folder could not be opened: ' . $d);
+            // In /tmp and /dev/shm, other services keep private folders (systemd-private-*, Site Shield's own
+            // reader cache). This account cannot have written into a folder it cannot open, so it is no gap.
+            $owner = @fileowner($d);
+            $me = function_exists('posix_geteuid') ? posix_geteuid() : -1;
+            if (!($shared && $d !== $dir && $owner !== false && $owner !== $me)) {
+                ms_gap('Folder could not be opened: ' . $d);
+            }
             continue;
         }
         while (($e = readdir($h)) !== false) {
@@ -1378,11 +1385,18 @@ final class MS_Moodle {
                 $this->plugintypes[$type] = $abs;
             }
         }
-        // Subplugin types declared by plugins (paths are relative to the web root).
+        // Subplugin types declared by plugins. "plugintypes" paths are relative to the web root;
+        // "subplugintypes" (Moodle 5.0+) paths are relative to the plugin's own folder.
         foreach ($this->plugintypes as $type => $dir) {
             foreach (glob($dir . '/*/db/subplugins.json') ?: [] as $sj) {
                 $s = json_decode(ms_read($sj, 1048576), true) ?: [];
-                $types = array_merge($s['plugintypes'] ?? [], $s['subplugintypes'] ?? []);
+                $types = is_array($s['plugintypes'] ?? null) ? $s['plugintypes'] : [];
+                $plugrel = substr(dirname($sj, 2), strlen($this->webroot) + 1);
+                foreach ((is_array($s['subplugintypes'] ?? null) ? $s['subplugintypes'] : []) as $st => $rel) {
+                    if (!isset($types[$st]) && is_string($rel) && ms_starts(dirname($sj, 2) . '/', $this->webroot . '/')) {
+                        $types[$st] = $plugrel . '/' . $rel;
+                    }
+                }
                 foreach ($types as $st => $rel) {
                     if (isset($this->plugintypes[$st])) {
                         continue;
@@ -2426,7 +2440,7 @@ function ms_check_persistence(MS_Report $r, ?MS_Moodle $m): void {
     // Executables dropped in temp folders by the web user.
     $drops = [];
     foreach (['/tmp', '/var/tmp', '/dev/shm'] as $d) {
-        foreach (ms_walk($d) as $f) {
+        foreach (ms_walk($d, [], false, true) as $f) {
             if (count($drops) > 30) {
                 break 2;
             }
@@ -5781,6 +5795,13 @@ function ms_db_endpoint(array $cfg, array $opts): array {
         'name' => (string) ($opts['dbname'] ?? ($cfg['dbname'] ?? '')),
         'prefix' => (string) ($cfg['prefix'] ?? 'mdl_'),
     ];
+    // PostgreSQL also takes a socket folder as its host (for example '/var/run/postgresql').
+    if ($db['host'] !== '' && $db['host'][0] === '/' && !isset($opts['dbhost'])) {
+        if ($db['socket'] === '') {
+            $db['socket'] = $db['host'];
+        }
+        $db['host'] = 'localhost';
+    }
     if ($db['type'] !== '' && !preg_match('/^[a-z]{2,20}$/', $db['type'])) {
         return [$db, 'The database type in config.php is not a plain name.'];
     }
