@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1] - 2026-12-13
+
+Bug fix release. If you run the root engine, install it from this release (its SHA-256 has changed). There is no need to enroll again.
+
+- Fixed false "Plugin folder name does not match its component" alerts on Moodle 5.0 and later. Since 1.0.4, Site Shield read the subplugin folders in `db/subplugins.json` ("subplugintypes") as if they were relative to the web root, not to their plugin, so standard subplugins such as `forumreport_summary` were looked for in the wrong folder. A clean Moodle 5.3 site showed about 63 high findings, a score of 0 and "Exposed", and root e-mailed them on every run. A new test checks every plugin and subplugin folder against Moodle's own list.
+- In /tmp, /var/tmp and /dev/shm, folders that belong to other accounts and cannot be opened (such as systemd's private folders, or the reader account's own cache) no longer make the in-site scan "Scan incomplete". A folder of the scanning account's own that cannot be opened is still reported.
+- `enroll` accepts a PostgreSQL socket folder given as the database host in config.php (for example `/var/run/postgresql`).
+
 ## [1.1.0] - 2026-12-13
 
 Privilege separation for the root engine. After upgrading, install the root engine from this release and run `enroll` again: it creates the `site-shield` reader account.
