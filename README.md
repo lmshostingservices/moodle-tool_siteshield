@@ -22,7 +22,7 @@ It is free, uses no AI and sends nothing to LMS Labs. Everything is checked on y
 3. On the *Monitoring* page, follow the commands to install the server engine as root. They download the engine from this release on GitHub, not from the plugin folder (the web server may be able to change that copy):
 
 ```
-curl -fsSLo /tmp/site-shield.php https://raw.githubusercontent.com/lmshostingservices/moodle-tool_siteshield/v1.0.4/lib/engine/site-shield.php
+curl -fsSLo /tmp/site-shield.php https://raw.githubusercontent.com/lmshostingservices/moodle-tool_siteshield/v1.1.0/lib/engine/site-shield.php
 sha256sum /tmp/site-shield.php   # must match the SHA-256 on the GitHub release page
 sudo install -o root -g root -m 0700 /tmp/site-shield.php /usr/local/sbin/site-shield
 sudo php /usr/local/sbin/site-shield enroll --moodle=/path/to/moodle --dataroot=/path/to/moodledata --webuser=www-data --email=you@example.com
@@ -34,7 +34,9 @@ sudo php /usr/local/sbin/site-shield key
 
 `enroll` records the site's code and moodledata folders, the web server account, the database endpoint and the alert address in a root-only file (`/etc/site-shield/sites.d/`). You give the moodledata folder and web server account yourself: Site Shield shows what `config.php` says, but does not take it on trust, because the web server may be able to change `config.php`. Root refuses to scan, watch or harden a Moodle site it has not enrolled.
 
-After enrolment, root writes, publishes and builds the hardening kit only with the enrolled paths, and connects only to the enrolled database. If `config.php` later points moodledata or the database somewhere else, the engine raises a finding. Root does still read Moodle's files, `config.php` (for the database password) and the database as things to scan, and it refuses plugin folders from Moodle's own lists that are links or lead outside the site.
+After enrolment, root writes, publishes and builds the hardening kit only with the enrolled paths, and connects only to the enrolled database. If `config.php` later points moodledata or the database somewhere else, the engine raises a finding.
+
+**Root never reads the site itself.** `enroll` also creates an unprivileged reader account (`site-shield` by default, or `--reader=NAME`) and adds it to the web server's group. For `check`, `watch` and `baseline`, root starts a separate process that drops all of root's privileges and becomes that account before it opens anything in the site: the Moodle code, `config.php`, moodledata, the plugin lists, the database and the Moodle downloads used for comparison. Root only checks what the reader sends back, and keeps for itself the server checks that need root (PHP, cron, SSH, sudo, logs, the web server's configuration), the baseline, signing and alerts. The reader is not the web server account, so code planted in the site cannot tamper with it either. If the reader cannot read part of the site, the scan says "Scan incomplete" and lists what it missed; the `lock-permissions` script in the hardening kit makes the code, `config.php` and moodledata readable by the web server's group. Use `--reader=none` only if you cannot add an account: root then reads the site itself, and every report says so.
 
 Then schedule it: a daily `check --publish` and a 15-minute `watch --publish` (the Monitoring page shows the exact lines, and the hardening kit includes systemd timers). Root sends its own e-mail or webhook alerts to the address saved by `enroll`. An alert only counts as sent when the mail system or webhook accepts it; if not, it is tried again on the next run and the failure shows in the report. To find out if the root engine stops running altogether, give `enroll` a `--ping=https://...` address from an outside monitor (a "dead man's switch" such as Healthchecks or Uptime Kuma): root pings it after every run, and the monitor alerts you when the pings stop.
 

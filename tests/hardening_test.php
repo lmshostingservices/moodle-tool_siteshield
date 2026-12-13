@@ -318,4 +318,53 @@ final class hardening_test extends \advanced_testcase {
         $clean = new \tool_siteshield\engine\MS_Report();
         $this->assertSame('Well protected', $clean->verdict());
     }
+
+    /**
+     * What the reader process sends back is checked before root adds it to the report.
+     */
+    public function test_reader_results_checked(): void {
+        \tool_siteshield\engine\ms_gap(null, true);
+        $r = new \tool_siteshield\engine\MS_Report();
+        \tool_siteshield\engine\ms_import_reader($r, [
+            'findings' => [
+                ['severity' => 'high', 'area' => 'Code', 'title' => 'Real finding', 'detail' => str_repeat('x', 20000), 'fix' => '',
+                    'evidence' => ['a.php', ['nested' => 'b.php']]],
+                ['severity' => 'urgent', 'area' => 'Code', 'title' => 'Made-up severity'],
+                'not a finding',
+            ],
+            'notes' => ['A note'],
+            'gaps' => ['File could not be read: x.php'],
+            'meta' => ['site' => 'https://example.test', 'root' => false, 'userrefs' => [['id' => '7', 'username' => 'admin']]],
+        ]);
+        $this->assertCount(1, $r->findings);
+        $this->assertSame('Real finding', $r->findings[0]['title']);
+        $this->assertSame(8000, strlen($r->findings[0]['detail']));
+        $this->assertArrayNotHasKey('root', $r->meta);
+        $this->assertSame('https://example.test', $r->meta['site']);
+        $this->assertSame('admin', $r->meta['userrefs'][7]['username']);
+        $this->assertSame(['A note'], $r->notes);
+        $this->assertSame(['File could not be read: x.php'], \tool_siteshield\engine\ms_gap(null, true));
+    }
+
+    /**
+     * The reader account is never root or the web server user.
+     */
+    public function test_reader_account_checked(): void {
+        [$root] = $this->fake_site("<?php\n\$CFG = new stdClass();\n\$CFG->dataroot = 'DATA';\n");
+        $m = new \tool_siteshield\engine\MS_Moodle($root, false);
+        $this->assertFalse($m->parsed);
+        $this->assertSame([], $m->cfg);
+        $m->enrolled = ['reader' => 'root', 'webuser' => 'www-data'];
+        $this->assertNull(\tool_siteshield\engine\ms_reader_account($m));
+        $m->enrolled = ['reader' => '', 'webuser' => 'www-data'];
+        $this->assertNull(\tool_siteshield\engine\ms_reader_account($m));
+        $m->enrolled = ['reader' => 'bad name;', 'webuser' => 'www-data'];
+        $this->assertNull(\tool_siteshield\engine\ms_reader_account($m));
+        if (function_exists('posix_getpwuid') && ($me = posix_getpwuid(posix_geteuid())) && $me['uid'] !== 0) {
+            $m->enrolled = ['reader' => $me['name'], 'webuser' => $me['name']];
+            $this->assertNull(\tool_siteshield\engine\ms_reader_account($m), 'the web server user cannot be the reader');
+        }
+        $m->parse();
+        $this->assertTrue($m->parsed);
+    }
 }

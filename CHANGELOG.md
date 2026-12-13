@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.0] - 2026-12-13
+
+Privilege separation for the root engine. After upgrading, install the root engine from this release and run `enroll` again: it creates the `site-shield` reader account.
+
+- Root no longer opens anything in the Moodle site. For `check`, `watch` and `baseline` it starts a process that drops all of root's privileges and becomes an unprivileged reader account before it reads the code, `config.php`, moodledata, the plugin lists, the database or the Moodle downloads used for comparison. Root checks what comes back (known severities, bounded sizes, expected fields only) before it adds it to the report.
+- `enroll` creates the reader account (`site-shield`, or `--reader=NAME`), with no shell and no home folder, and adds it to the web server's group so it can read the site. It is never root or the web server account. `--reader=none` keeps the old behaviour, and every report then says root read the site itself.
+- Root keeps only what needs root: PHP and server checks, cron, SSH, sudo and web server configuration, logs, the baseline, signing, publishing and alerts.
+- New `--max-time`: a site scan that runs too long is stopped and reported as a high finding, so a flood of files cannot keep the scan from finishing quietly (3 hours for `check`, 30 minutes for `watch` by default).
+- Files in the web server account's home folder are recorded without following links.
+
 ## [1.0.4] - 2026-12-13
 
 Security release: fixes from an independent review of 1.0.3. After upgrading, install the root engine from this release and run `enroll` again (it now needs `--dataroot` and `--webuser`, and records the database), then trust the key again only if its fingerprint changed (it should not).

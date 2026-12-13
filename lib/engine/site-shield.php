@@ -63,7 +63,7 @@ if (!defined('SITESHIELD_LIBRARY')) {
 /**
  * Engine release.
  */
-const MS_VERSION = '1.0.4';
+const MS_VERSION = '1.1.0';
 /**
  * Date the signatures and release data were last updated.
  */
@@ -310,6 +310,22 @@ function ms_which(string $bin): string {
  */
 function ms_is_root(): bool {
     return function_exists('posix_geteuid') ? posix_geteuid() === 0 : trim(ms_cmd('id -u')) === '0';
+}
+
+/**
+ * Whether this run acts for root: root itself, or the reader process root started to scan a site.
+ *
+ * Root's rules (only the enrolled paths and database, never config.php's) apply to both.
+ *
+ * @param bool|null $set mark this process as root's reader (set in the reader process only)
+ * @return bool
+ */
+function ms_root_run(?bool $set = null): bool {
+    static $forced = null;
+    if ($set !== null) {
+        $forced = $set;
+    }
+    return $forced ?? (ms_is_root() && !defined('SITESHIELD_LIBRARY'));
 }
 
 /**
@@ -595,7 +611,9 @@ final class MS_Report {
             'Parts of the scan could not be completed',
             $n . ' file(s), folder(s) or check(s) could not be checked completely, so the result does not cover them. '
                 . 'Attackers can pad or lock files to keep them out of a scan.',
-            'Look at each item below. A very large or unreadable PHP file in Moodle\'s code or moodledata is suspicious in itself.',
+            'Look at each item below. A very large or unreadable PHP file in Moodle\'s code or moodledata is suspicious in itself. '
+                . 'If many files or folders are listed, check that the reader account can read the site: the lock-permissions '
+                . 'script in the hardening kit makes code, config.php and moodledata readable by the web server\'s group.',
             array_slice($this->gaps, 0, 25)
         );
     }
@@ -874,14 +892,35 @@ final class MS_Moodle {
         return null;
     }
 
+    /** @var bool whether config.php, version.php and the plugin lists have been read */
+    public $parsed = false;
+
     /**
-     * Read config.php, version.php and the plugin types of a Moodle site.
+     * Find a Moodle site, and read its config.php, version.php and plugin types unless told not to.
+     *
+     * Root makes a site without reading it ($parse false) when its reader account will read the site instead.
      *
      * @param string $root
+     * @param bool $parse
      */
-    public function __construct(string $root) {
+    public function __construct(string $root, bool $parse = true) {
         $this->root = realpath($root) ?: $root;
         $this->webroot = is_file($this->root . '/public/version.php') ? $this->root . '/public' : $this->root;
+        if ($parse) {
+            $this->parse();
+        }
+    }
+
+    /**
+     * Read config.php, version.php and the plugin types.
+     *
+     * @return void
+     */
+    public function parse(): void {
+        if ($this->parsed) {
+            return;
+        }
+        $this->parsed = true;
         // Root never follows a config.php link: it could point at a file only root may read.
         $cfgfile = $this->root . '/config.php';
         $this->configtext = ms_is_root() ? ms_read($cfgfile, 1048576) : (string) @file_get_contents(
@@ -891,6 +930,9 @@ final class MS_Moodle {
             0,
             1048576
         );
+        if ($this->configtext === '' && file_exists($cfgfile)) {
+            ms_gap('config.php could not be read (' . $cfgfile . ')');
+        }
         $this->cfg = self::parse_assignments($this->configtext, 'CFG');
         [$this->cfgshape, $this->cfgdynamic] = self::config_shape($this->configtext);
         $vtext = ms_read($this->webroot . '/version.php', 1048576);
@@ -1460,7 +1502,7 @@ final class MS_DB {
         $c = $m->cfg;
         [$now] = ms_db_endpoint($c, []);
         $end = $now;
-        if (ms_is_root() && !defined('SITESHIELD_LIBRARY')) {
+        if (ms_root_run()) {
             // Root connects only to the database recorded at enrolment, never to one config.php now names.
             if (!is_array($m->enrolled['db'] ?? null)) {
                 $r->add(
@@ -5673,6 +5715,19 @@ function ms_enroll(MS_Moodle $m, array $opts): array {
         return [false, $dberror];
     }
     $site['db'] = $db;
+    // The unprivileged account that reads the site for root (1.1). --reader=none leaves root reading it itself.
+    $reader = is_string($opts['reader'] ?? null) ? (string) $opts['reader'] : MS_READER_DEFAULT;
+    $readertext = 'no reader account';
+    if ($reader !== 'none' && ms_is_root()) {
+        if (!ms_valid_user($reader) || $reader === $webuser) {
+            return [false, 'The reader account must be a plain user name, and not the web server user. Pass --reader=NAME.'];
+        }
+        [$ok, $readertext] = ms_ensure_reader($reader, $webuser);
+        if (!$ok) {
+            return [false, $readertext . ' Pass --reader=NAME for an existing account, or --reader=none.'];
+        }
+        $site['reader'] = $reader;
+    }
     if (!empty($opts['ping'])) {
         if (!preg_match('#^https://[^\s\'"]+$#', (string) $opts['ping'])) {
             return [false, 'The monitor ping address must be an https:// address.'];
@@ -5702,7 +5757,8 @@ function ms_enroll(MS_Moodle $m, array $opts): array {
     $m->enrolled = $site;
     $dbtext = $db['type'] === '' ? 'no database' : 'database ' . $db['type'] . ' ' . $db['name'] . ' on '
         . ($db['socket'] !== '' ? $db['socket'] : $db['host'] . ($db['port'] !== '' ? ':' . $db['port'] : ''));
-    return [true, 'Enrolled ' . $m->root . ' (moodledata ' . $real . ', web user ' . $webuser . ', ' . $dbtext . ') in ' . $file
+    return [true, 'Enrolled ' . $m->root . ' (moodledata ' . $real . ', web user ' . $webuser . ', ' . $readertext . ', ' . $dbtext
+        . ') in ' . $file
         . '. Check the database: if it is not the one this site uses, enroll again with --dbhost, --dbport, --dbsocket '
         . 'or --dbname.'];
 }
@@ -5893,6 +5949,21 @@ function ms_snapshot(MS_Moodle $m, array $opts): array {
         $snap['adminids'] = array_column($rows, 'id', 'username');
         sort($snap['admins']);
     }
+    // Root's own part (cron, SSH, web server and PHP configuration) is read by root, before the reader starts.
+    $host = is_array($opts['_host'] ?? null) ? $opts['_host'] : ms_snapshot_host($m);
+    $snap['cron'] = $host['cron'];
+    $snap['sys'] = $host['sys'];
+    return $snap;
+}
+
+/**
+ * The part of the baseline that only root can read: cron, SSH, sudo, web server and PHP configuration.
+ *
+ * @param MS_Moodle $m
+ * @return array [cron => [file => sha1], sys => [file => sha1]]
+ */
+function ms_snapshot_host(MS_Moodle $m): array {
+    $snap = ['cron' => [], 'sys' => []];
     foreach (
         array_merge(
             ['/etc/crontab'],
@@ -5922,13 +5993,425 @@ function ms_snapshot(MS_Moodle $m, array $opts): array {
             }
         }
     }
-    $home = function_exists('posix_getpwnam') && ($p = @posix_getpwnam(ms_web_user($m))) ? $p['dir'] : '/var/www';
+    $webuser = (string) ($m->enrolled['webuser'] ?? ms_web_user($m));
+    $home = function_exists('posix_getpwnam') && ($p = @posix_getpwnam($webuser)) ? $p['dir'] : '/var/www';
     foreach (['.bashrc', '.profile', '.ssh/authorized_keys'] as $f) {
-        if (is_file($home . '/' . $f)) {
-            $snap['cron'][$home . '/' . $f] = @sha1_file($home . '/' . $f);
+        if (is_file($home . '/' . $f) || is_link($home . '/' . $f)) {
+            // The web user owns these: never follow a link they planted.
+            $snap['cron'][$home . '/' . $f] = ms_fingerprint($home . '/' . $f);
         }
     }
     return $snap;
+}
+
+// Privilege separation: root reads the site through an unprivileged reader account.
+
+/**
+ * Name of the reader account "enroll" creates when none is given.
+ */
+const MS_READER_DEFAULT = 'site-shield';
+
+/**
+ * Whether PHP can start a process as another account (pcntl and posix, standard in the PHP command line).
+ *
+ * @return bool
+ */
+function ms_reader_supported(): bool {
+    foreach (
+        ['pcntl_fork', 'pcntl_waitpid', 'posix_setuid', 'posix_setgid', 'posix_initgroups', 'posix_kill',
+        'stream_socket_pair'] as $fn
+    ) {
+        if (!function_exists($fn)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * The enrolled reader account, checked: a real account that is neither root nor the web server.
+ *
+ * @param MS_Moodle $m
+ * @return array|null [name, uid, gid]
+ */
+function ms_reader_account(MS_Moodle $m): ?array {
+    $name = (string) ($m->enrolled['reader'] ?? '');
+    if ($name === '' || !ms_valid_user($name) || !function_exists('posix_getpwnam')) {
+        return null;
+    }
+    $pw = @posix_getpwnam($name);
+    if (!$pw || (int) $pw['uid'] === 0 || (int) $pw['gid'] === 0) {
+        return null;
+    }
+    $web = @posix_getpwnam((string) ($m->enrolled['webuser'] ?? ''));
+    if ($web && (int) $web['uid'] === (int) $pw['uid']) {
+        return null;
+    }
+    return ['name' => $name, 'uid' => (int) $pw['uid'], 'gid' => (int) $pw['gid']];
+}
+
+/**
+ * Whether root should read this site through its reader account.
+ *
+ * @param MS_Moodle $m
+ * @return bool
+ */
+function ms_use_reader(MS_Moodle $m): bool {
+    return ms_is_root() && !defined('SITESHIELD_LIBRARY') && $m->enrolled !== null && ms_reader_supported()
+        && ms_reader_account($m) !== null;
+}
+
+/**
+ * Say why root is reading the site itself, when it is.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @return void
+ */
+function ms_reader_notice(MS_Report $r, MS_Moodle $m): void {
+    if (!ms_is_root() || defined('SITESHIELD_LIBRARY') || $m->enrolled === null) {
+        return;
+    }
+    $why = !ms_reader_supported() ? 'PHP\'s pcntl and posix extensions are not available to the command line'
+        : ((string) ($m->enrolled['reader'] ?? '') === '' ? 'no reader account was enrolled'
+        : 'the reader account "' . $m->enrolled['reader'] . '" is missing, or is root or the web server user');
+    $r->add(
+        'medium',
+        'Site Shield',
+        'Root reads this site\'s files itself',
+        'Site Shield normally reads the site\'s code, moodledata and database as a separate, unprivileged reader account, '
+            . 'so that nothing an attacker plants in the site is ever opened by root. Here root does it itself, because ' . $why
+            . '.',
+        'Run enroll again (it creates the reader account): site-shield enroll --moodle=' . $m->root . ' --dataroot='
+            . $m->dataroot() . ' --webuser=' . (string) ($m->enrolled['webuser'] ?? 'www-data')
+    );
+}
+
+/**
+ * Make sure the reader account exists and can read the site (it joins the web server's group). Root only.
+ *
+ * @param string $reader
+ * @param string $webuser
+ * @return array [bool ok, string message]
+ */
+function ms_ensure_reader(string $reader, string $webuser): array {
+    if (!function_exists('posix_getpwnam') || !ms_can_exec()) {
+        return [false, 'Cannot manage accounts here (PHP posix or shell commands are not available).'];
+    }
+    $web = @posix_getpwnam($webuser);
+    if (!$web) {
+        return [false, 'There is no web server user "' . $webuser . '".'];
+    }
+    $webgroup = (string) ((@posix_getgrgid((int) $web['gid']))['name'] ?? '');
+    if ($webgroup === '' || (int) $web['gid'] === 0) {
+        return [false, 'The web server user\'s group could not be found, or it is root\'s group.'];
+    }
+    $pw = @posix_getpwnam($reader);
+    if (!$pw) {
+        $nologin = ms_which('nologin') ?: '/bin/false';
+        ms_cmd('useradd --system --user-group --no-create-home --home-dir / --shell ' . escapeshellarg($nologin) . ' '
+            . escapeshellarg($reader));
+        $pw = @posix_getpwnam($reader);
+        if (!$pw) {
+            return [false, 'Could not create the reader account "' . $reader . '" (useradd failed).'];
+        }
+    }
+    if ((int) $pw['uid'] === 0 || (int) $pw['uid'] === (int) $web['uid'] || (int) $pw['gid'] === 0) {
+        return [false, 'The reader account "' . $reader . '" must not be root or the web server user.'];
+    }
+    $members = (array) ((@posix_getgrgid((int) $web['gid']))['members'] ?? []);
+    if ((int) $pw['gid'] !== (int) $web['gid'] && !in_array($reader, $members, true)) {
+        ms_cmd('usermod -a -G ' . escapeshellarg($webgroup) . ' ' . escapeshellarg($reader));
+        $members = (array) ((@posix_getgrgid((int) $web['gid']))['members'] ?? []);
+        if (!in_array($reader, $members, true)) {
+            return [false, 'Could not add the reader account "' . $reader . '" to the group ' . $webgroup . ' (usermod failed).'];
+        }
+    }
+    return [true, 'reader account ' . $reader . ' (group ' . $webgroup . ')'];
+}
+
+/**
+ * Run a job as the reader account in a child process, and return what it sent back.
+ *
+ * The child drops every root privilege before the job starts, so code or files planted in the site
+ * can never be opened by root. The parent waits no longer than $timeout and accepts at most 256 MB.
+ *
+ * @param array $acct [name, uid, gid] from ms_reader_account()
+ * @param callable $job returns an array
+ * @param int $timeout seconds
+ * @return array [array|null result, string|null error]
+ */
+function ms_as_reader(array $acct, callable $job, int $timeout): array {
+    $pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    if (!$pair) {
+        return [null, 'could not open a channel to the reader process'];
+    }
+    // Anything buffered now would otherwise be written twice, once by each process.
+    fflush(STDOUT);
+    fflush(STDERR);
+    $pid = pcntl_fork();
+    if ($pid === -1) {
+        fclose($pair[0]);
+        fclose($pair[1]);
+        return [null, 'could not start the reader process'];
+    }
+    if ($pid === 0) {
+        fclose($pair[0]);
+        $dropped = @posix_initgroups($acct['name'], $acct['gid']) && @posix_setgid($acct['gid']) && @posix_setuid($acct['uid'])
+            && posix_getuid() === $acct['uid'] && posix_geteuid() === $acct['uid'] && posix_getgid() === $acct['gid']
+            && posix_getegid() === $acct['gid'] && !@posix_setuid(0);
+        if (!$dropped) {
+            $out = ['error' => 'could not switch to the reader account ' . $acct['name']];
+        } else {
+            @chdir('/');
+            umask(077);
+            putenv('HOME=/');
+            try {
+                $out = ['ok' => $job()];
+            } catch (\Throwable $e) {
+                $out = ['error' => get_class($e) . ': ' . $e->getMessage()];
+            }
+        }
+        $json = (string) json_encode($out, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        for ($off = 0, $len = strlen($json); $off < $len;) {
+            $n = @fwrite($pair[1], substr($json, $off, 1048576));
+            if (!$n) {
+                break;
+            }
+            $off += $n;
+        }
+        fclose($pair[1]);
+        exit($dropped ? 0 : 97);
+    }
+    fclose($pair[1]);
+    stream_set_blocking($pair[0], false);
+    $buf = '';
+    $error = null;
+    $deadline = time() + max(60, $timeout);
+    while (true) {
+        $left = $deadline - time();
+        if ($left <= 0) {
+            $error = 'it did not finish within ' . round(max(60, $timeout) / 60) . ' minutes (raise --max-time)';
+            break;
+        }
+        $rd = [$pair[0]];
+        $wr = null;
+        $ex = null;
+        $n = @stream_select($rd, $wr, $ex, min($left, 5));
+        if ($n === false || $n === 0) {
+            continue;
+        }
+        $chunk = fread($pair[0], 1048576);
+        if ($chunk === false || ($chunk === '' && feof($pair[0]))) {
+            break;
+        }
+        $buf .= $chunk;
+        if (strlen($buf) > 268435456) {
+            $error = 'it sent back more than 256 MB';
+            break;
+        }
+    }
+    fclose($pair[0]);
+    if ($error !== null) {
+        @posix_kill($pid, 9);
+    }
+    pcntl_waitpid($pid, $status);
+    if ($error !== null) {
+        return [null, $error];
+    }
+    $data = json_decode($buf, true);
+    if (!is_array($data)) {
+        return [null, 'it stopped without a result (exit status ' . (pcntl_wifexited($status) ? pcntl_wexitstatus($status)
+            : 'signal') . ')'];
+    }
+    if (isset($data['error'])) {
+        return [null, (string) $data['error']];
+    }
+    return [is_array($data['ok'] ?? null) ? $data['ok'] : [], null];
+}
+
+/**
+ * Run part of a scan as the reader account and add what it found to the report.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m the site as root knows it (enrolled paths; not read)
+ * @param array $opts
+ * @param callable $job function (MS_Report $r, MS_Moodle $m): array, run as the reader
+ * @param int $timeout seconds
+ * @return array|null what the job returned, or null when it failed
+ */
+function ms_reader_job(MS_Report $r, MS_Moodle $m, array $opts, callable $job, int $timeout): ?array {
+    $acct = ms_reader_account($m);
+    [$data, $err] = ms_as_reader($acct, function () use ($m, $job) {
+        ms_root_run(true);
+        ms_gap(null, true);
+        $site = new MS_Moodle($m->root);
+        $site->enrolled = $m->enrolled;
+        $rr = new MS_Report();
+        $extra = $job($rr, $site);
+        return ['findings' => $rr->findings, 'notes' => $rr->notes, 'meta' => $rr->meta,
+            'gaps' => array_merge($rr->gaps, ms_gap(null, true)), 'extra' => $extra];
+    }, $timeout);
+    if ($data === null) {
+        $r->add(
+            'high',
+            'Site Shield',
+            'The scan of this site did not finish',
+            'The reader account ' . $acct['name'] . ' reads the site\'s code, moodledata and database. Its run failed: ' . $err
+                . '. Nothing it would have checked is covered by this report.',
+            'Run the same command by hand to see the error. A site this large may need a higher --max-time.'
+        );
+        ms_gap('Site scan as ' . $acct['name'] . ': ' . $err);
+        return null;
+    }
+    ms_import_reader($r, $data);
+    return is_array($data['extra'] ?? null) ? $data['extra'] : [];
+}
+
+/**
+ * Add what the reader process found to root's report, keeping only well-formed, bounded values.
+ *
+ * @param MS_Report $r
+ * @param array $data
+ * @return void
+ */
+function ms_import_reader(MS_Report $r, array $data): void {
+    $str = function ($v, int $max): string {
+        return is_scalar($v) ? substr((string) $v, 0, $max) : '';
+    };
+    $clean = function ($v, int $depth = 0) use (&$clean, $str) {
+        if (!is_array($v)) {
+            return $str($v, 4000);
+        }
+        if ($depth > 2) {
+            return '';
+        }
+        $out = [];
+        foreach (array_slice($v, 0, 20000, true) as $k => $item) {
+            $out[is_int($k) ? $k : $str($k, 500)] = $clean($item, $depth + 1);
+        }
+        return $out;
+    };
+    $quiet = MS_CLI::$quiet;
+    MS_CLI::$quiet = true; // The reader already showed these as it found them.
+    foreach (array_slice(is_array($data['findings'] ?? null) ? $data['findings'] : [], 0, 5000) as $f) {
+        if (!is_array($f) || !isset(MS_Report::ORDER[$f['severity'] ?? ''])) {
+            continue;
+        }
+        $ev = [];
+        foreach (array_slice(is_array($f['evidence'] ?? null) ? $f['evidence'] : [], 0, 500) as $e) {
+            $ev[] = $clean($e, 1);
+        }
+        $r->add(
+            (string) $f['severity'],
+            $str($f['area'] ?? '', 100),
+            $str($f['title'] ?? '', 500),
+            $str($f['detail'] ?? '', 8000),
+            $str($f['fix'] ?? '', 4000),
+            $ev
+        );
+    }
+    MS_CLI::$quiet = $quiet;
+    foreach (array_slice(is_array($data['notes'] ?? null) ? $data['notes'] : [], 0, 200) as $n) {
+        $r->note($str($n, 2000));
+    }
+    foreach (array_slice(is_array($data['gaps'] ?? null) ? $data['gaps'] : [], 0, 500) as $g) {
+        ms_gap($str($g, 1000));
+    }
+    $meta = is_array($data['meta'] ?? null) ? $data['meta'] : [];
+    foreach (
+        ['site', 'addon_plugins', 'code_files', 'integrity_files_compared', 'integrity_reference', 'moodle_branch',
+        'moodle_release', 'moodledata_files_checked', 'site_admins'] as $k
+    ) {
+        if (array_key_exists($k, $meta)) {
+            $r->meta[$k] = $clean($meta[$k]);
+        }
+    }
+    foreach (array_slice(is_array($meta['userrefs'] ?? null) ? $meta['userrefs'] : [], 0, 1000) as $u) {
+        if (is_array($u) && isset($u['id']) && is_numeric($u['id'])) {
+            $r->user((int) $u['id'], $str($u['username'] ?? '', 100), $str($u['ip'] ?? '', 64));
+        }
+    }
+}
+
+/**
+ * The site's part of a baseline, read by the reader account, checked, with root's own part added.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param MS_Report $r where a failure is reported
+ * @return array|null
+ */
+function ms_reader_snapshot(MS_Moodle $m, array $opts, MS_Report $r): ?array {
+    $host = ms_snapshot_host($m);
+    $snap = ms_reader_job($r, $m, $opts, function (MS_Report $rr, MS_Moodle $mm) use ($opts, $host) {
+        return ms_snapshot($mm, ['_host' => $host] + $opts);
+    }, (int) ($opts['max-time'] ?? 10800));
+    if ($snap === null) {
+        return null;
+    }
+    $fp = function ($v): string {
+        return is_string($v) && preg_match('/^(link:)?[0-9a-f]{40}$|^$/', $v) ? $v : '';
+    };
+    $out = ['time' => time(), 'root' => $m->root, 'release' => substr((string) ($snap['release'] ?? ''), 0, 200), 'code' => [],
+        'data' => [], 'admins' => [], 'adminids' => [], 'plugins' => [], 'cron' => $host['cron'], 'sys' => $host['sys'],
+        'config' => $fp($snap['config'] ?? '')];
+    foreach (['code', 'data'] as $k) {
+        foreach (is_array($snap[$k] ?? null) ? $snap[$k] : [] as $rel => $sum) {
+            if (is_string($rel) && strlen($rel) < 4096 && count($out[$k]) < 2000000) {
+                $out[$k][$rel] = $fp($sum);
+            }
+        }
+    }
+    foreach (['admins', 'plugins'] as $k) {
+        foreach (is_array($snap[$k] ?? null) ? $snap[$k] : [] as $v) {
+            if (is_scalar($v)) {
+                $out[$k][] = substr((string) $v, 0, 200);
+            }
+        }
+    }
+    foreach (is_array($snap['adminids'] ?? null) ? $snap['adminids'] : [] as $name => $id) {
+        $out['adminids'][substr((string) $name, 0, 200)] = (int) $id;
+    }
+    return $out;
+}
+
+/**
+ * Compare the site with the baseline, reading the site as the reader account when root has one.
+ *
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param MS_Report $r
+ * @return void
+ */
+function ms_watch_site(MS_Moodle $m, array $opts, MS_Report $r): void {
+    if (!ms_use_reader($m)) {
+        ms_reader_notice($r, $m);
+        $m->parse();
+        ms_check_enrolment($r, $m);
+        ms_watch($m, $opts, $r);
+        return;
+    }
+    $opts['_baseline'] = ms_read_baseline(ms_state_file($opts, $m));
+    $opts['_host'] = ms_snapshot_host($m);
+    ms_reader_job($r, $m, $opts, function (MS_Report $rr, MS_Moodle $mm) use ($opts) {
+        ms_check_enrolment($rr, $mm);
+        ms_watch($mm, $opts, $rr);
+        return [];
+    }, (int) ($opts['max-time'] ?? 1800));
+}
+
+/**
+ * The text of a baseline file, or null when there is none.
+ *
+ * @param string $sf
+ * @return string|null
+ */
+function ms_read_baseline(string $sf): ?string {
+    if (is_link($sf) || !is_file($sf)) {
+        return null;
+    }
+    return ms_read($sf, 268435456);
 }
 
 /**
@@ -5941,11 +6424,13 @@ function ms_snapshot(MS_Moodle $m, array $opts): array {
 function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
     ms_offline(!empty($opts['offline']));
     $sf = ms_state_file($opts, $m);
-    if (!is_file($sf)) {
+    // Root reads its own baseline and hands it to the reader, which cannot open root's state folder.
+    $base = array_key_exists('_baseline', $opts) ? $opts['_baseline'] : ms_read_baseline($sf);
+    if ($base === null) {
         $r->add('high', 'Watch', 'No baseline yet', 'Run "site-shield check" until it is clean, then "site-shield baseline".', '');
         return;
     }
-    $old = json_decode((string) file_get_contents($sf), true);
+    $old = json_decode((string) $base, true);
     if (!is_array($old) || !isset($old['code'], $old['data'], $old['release'])) {
         $r->add(
             'high',
@@ -6517,6 +7002,11 @@ Options
   --ping=URL           enroll, check, watch: https address of an outside monitor (a "dead
                        man's switch") that alerts when the pings stop. Saved by enroll.
   --server-only        check: only check the server, without a Moodle site.
+  --reader=NAME        enroll: the unprivileged account that reads the site for root
+                       (default site-shield, created if missing and added to the web
+                       server's group). --reader=none makes root read the site itself.
+  --max-time=SECONDS   check, watch, baseline: stop the site scan after this long
+                       (default 10800 for check and baseline, 1800 for watch).
   --out=DIR            Where "harden" writes the kit (root: a new folder, default
                        /root/site-shield-hardening).
   --email=ADDR         check, watch: e-mail alerts (uses the server's mail()). Saved by
@@ -6550,9 +7040,8 @@ function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
     $r->meta['root'] = ms_is_root();
     $skip = array_flip(array_map('trim', explode(',', (string) ($opts['skip'] ?? ''))));
     if ($m) {
-        $r->meta['site'] = ($m->cfg['wwwroot'] ?? '') . ' (' . $m->root . ')';
-        $r->meta['web_user'] = ms_web_user($m);
-        ms_check_enrolment($r, $m);
+        $r->meta['site'] = ($m->enrolled['wwwroot'] ?? ($m->cfg['wwwroot'] ?? '')) . ' (' . $m->root . ')';
+        $r->meta['web_user'] = (string) ($m->enrolled['webuser'] ?? ms_web_user($m));
     } else {
         $r->meta['site'] = 'no Moodle found';
         $r->note(
@@ -6571,37 +7060,61 @@ function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
         ms_check_logs($r, $opts);
     }
     if ($m) {
-        $db = isset($skip['db']) ? null : MS_DB::connect($m, $r);
-        if (!isset($skip['version'])) {
-            ms_check_version($r, $m, $opts, $db);
-        }
-        if (!isset($skip['config'])) {
-            ms_check_config($r, $m);
-        }
-        if (!isset($skip['perms'])) {
-            ms_check_permissions($r, $m);
-        }
-        if (!isset($skip['integrity'])) {
-            ms_check_integrity($r, $m, $opts);
-        }
-        if (!isset($skip['data'])) {
-            ms_check_moodledata($r, $m, $opts);
-        }
-        if (!isset($skip['files'])) {
-            ms_check_exposed_files($r, $m);
+        if (ms_use_reader($m)) {
+            // The site's files and database are read by the unprivileged reader account, never by root.
+            ms_reader_job($r, $m, $opts, function (MS_Report $rr, MS_Moodle $mm) use ($opts, $skip) {
+                ms_site_checks($rr, $mm, $opts, $skip);
+                return [];
+            }, (int) ($opts['max-time'] ?? 10800));
+        } else {
+            ms_reader_notice($r, $m);
+            $m->parse();
+            ms_site_checks($r, $m, $opts, $skip);
         }
         if (!isset($skip['host'])) {
             ms_check_server_health($r, $m);
-        }
-        if ($db) {
-            ms_check_db($r, $m, $db, $opts);
-            ms_check_moodle_access($r, $m, $db);
         }
     }
     if (!empty($opts['url']) && !isset($skip['web'])) {
         ms_check_web($r, $m, (string) $opts['url']);
     }
     return $r;
+}
+
+/**
+ * The checks that read the Moodle site itself: its code, moodledata, config.php and database.
+ *
+ * @param MS_Report $r
+ * @param MS_Moodle $m
+ * @param array $opts
+ * @param array $skip parts to skip
+ * @return void
+ */
+function ms_site_checks(MS_Report $r, MS_Moodle $m, array $opts, array $skip): void {
+    ms_check_enrolment($r, $m);
+    $db = isset($skip['db']) ? null : MS_DB::connect($m, $r);
+    if (!isset($skip['version'])) {
+        ms_check_version($r, $m, $opts, $db);
+    }
+    if (!isset($skip['config'])) {
+        ms_check_config($r, $m);
+    }
+    if (!isset($skip['perms'])) {
+        ms_check_permissions($r, $m);
+    }
+    if (!isset($skip['integrity'])) {
+        ms_check_integrity($r, $m, $opts);
+    }
+    if (!isset($skip['data'])) {
+        ms_check_moodledata($r, $m, $opts);
+    }
+    if (!isset($skip['files'])) {
+        ms_check_exposed_files($r, $m);
+    }
+    if ($db) {
+        ms_check_db($r, $m, $db, $opts);
+        ms_check_moodle_access($r, $m, $db);
+    }
 }
 
 /**
@@ -6612,7 +7125,7 @@ function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
  * @return void
  */
 function ms_check_enrolment(MS_Report $r, MS_Moodle $m): void {
-    if (!ms_is_root() || defined('SITESHIELD_LIBRARY')) {
+    if (!ms_root_run()) {
         return;
     }
     if ($m->enrolled === null) {
@@ -6774,9 +7287,13 @@ function ms_main(array $argv): int {
         return 3;
     }
     $root = MS_Moodle::locate(is_string($opts['moodle'] ?? null) ? $opts['moodle'] : null);
-    $m = ($root && empty($opts['server-only'])) ? new MS_Moodle($root) : null;
+    // Root does not read the site before it knows whether its reader account will do it.
+    $m = ($root && empty($opts['server-only'])) ? new MS_Moodle($root, !ms_is_root()) : null;
     if ($m) {
         ms_load_site($m, $opts);
+        if (!in_array($cmd, ['check', 'scan', 'watch', 'baseline'], true) || !ms_use_reader($m)) {
+            $m->parse();
+        }
     }
     // Root only works on a site whose paths root itself recorded: config.php may have been changed by the web server.
     if ($m && $m->enrolled === null && ms_is_root() && in_array($cmd, ['check', 'scan', 'watch', 'baseline', 'harden'], true)) {
@@ -6839,7 +7356,11 @@ function ms_main(array $argv): int {
                     return 2;
                 }
             }
-            $snap = ms_snapshot($m, $opts);
+            $snap = ms_use_reader($m) ? ms_reader_snapshot($m, $opts, $chk ?? new MS_Report()) : ms_snapshot($m, $opts);
+            if ($snap === null) {
+                fwrite(STDERR, "Not saving a baseline: the reader account could not read the site. Run \"check\" to see why.\n");
+                return 3;
+            }
             $sf = ms_state_file($opts, $m);
             if (!ms_atomic_write($sf, (string) json_encode($snap), 0600)) {
                 fwrite(STDERR, "Could not write $sf\n");
@@ -6856,9 +7377,8 @@ function ms_main(array $argv): int {
             }
             $r->meta['site'] = $m->root;
             $r->meta['time'] = time();
-            ms_check_enrolment($r, $m);
             ms_gap(null, true);
-            ms_watch($m, $opts, $r);
+            ms_watch_site($m, $opts, $r);
             $r->finish();
             ms_alert($r, $opts, $m);
             ms_ping($r, $opts, $m, 'watch');
