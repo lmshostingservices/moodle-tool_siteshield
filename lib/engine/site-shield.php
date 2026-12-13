@@ -63,11 +63,11 @@ if (!defined('SITESHIELD_LIBRARY')) {
 /**
  * Engine release.
  */
-const MS_VERSION = '1.0.3';
+const MS_VERSION = '1.0.4';
 /**
  * Date the signatures and release data were last updated.
  */
-const MS_DATA_DATE = '2026-12-12';
+const MS_DATA_DATE = '2026-12-13';
 
 // Threat data. Updated with each Site Shield release; "update-intel" refreshes
 // the Moodle part online where possible.
@@ -446,6 +446,7 @@ function ms_walk(string $dir, array $skipdirs = [], bool $followlinks = false): 
         $d = array_pop($stack);
         $h = @opendir($d);
         if (!$h) {
+            ms_gap('Folder could not be opened: ' . $d);
             continue;
         }
         while (($e = readdir($h)) !== false) {
@@ -504,6 +505,30 @@ function ms_read(string $file, int $max = 8388608): string {
 }
 
 /**
+ * Record something the scan could not check completely, or return (and optionally clear) what was recorded.
+ *
+ * Low-level readers have no report to hand, so they record here and MS_Report::finish() collects it.
+ *
+ * @param string|null $what what could not be checked, or null to read
+ * @param bool $take clear the list after reading
+ * @return string[]
+ */
+function ms_gap(?string $what, bool $take = false): array {
+    static $gaps = [];
+    if ($what !== null) {
+        if (count($gaps) < 500) {
+            $gaps[$what] = $what;
+        }
+        return [];
+    }
+    $out = array_values($gaps);
+    if ($take) {
+        $gaps = [];
+    }
+    return $out;
+}
+
+/**
  * Fingerprint of a file for the baseline. A link is recorded by where it points, without following it.
  *
  * @param string $file
@@ -542,6 +567,38 @@ final class MS_Report {
     public $meta = [];
     /** @var string[] Notes for the report footer. */
     public $notes = [];
+    /** @var string[] Files, folders and checks that could not be checked completely. */
+    public $gaps = [];
+    /** @var bool Whether finish() has added the incomplete-scan finding. */
+    private $finished = false;
+
+    /**
+     * Take the gaps recorded while scanning, and add one finding that lists them.
+     *
+     * A scan that could not read everything must never look the same as a clean one.
+     *
+     * @return void
+     */
+    public function finish(): void {
+        if ($this->finished) {
+            return;
+        }
+        $this->finished = true;
+        $this->gaps = array_values(array_unique(array_merge($this->gaps, ms_gap(null, true))));
+        if (!$this->gaps) {
+            return;
+        }
+        $n = count($this->gaps);
+        $this->add(
+            'medium',
+            'Site Shield',
+            'Parts of the scan could not be completed',
+            $n . ' file(s), folder(s) or check(s) could not be checked completely, so the result does not cover them. '
+                . 'Attackers can pad or lock files to keep them out of a scan.',
+            'Look at each item below. A very large or unreadable PHP file in Moodle\'s code or moodledata is suspicious in itself.',
+            array_slice($this->gaps, 0, 25)
+        );
+    }
 
     /**
      * Severity order, most severe first.
@@ -662,6 +719,9 @@ final class MS_Report {
         if ($c['high'] > 0) {
             return 'Exposed';
         }
+        if ($this->gaps || ms_gap(null)) {
+            return 'Scan incomplete';
+        }
         if ($c['medium'] > 0) {
             return 'Needs hardening';
         }
@@ -776,6 +836,10 @@ final class MS_Moodle {
     public $cfgdynamic = [];
     /** @var array|null the root-owned site file written by "enroll", when one matches this site */
     public $enrolled = null;
+    /** @var array plugin type => path the site's metadata gave, refused because it is not a plain path inside the site */
+    public $rejectedtypes = [];
+    /** @var string[] plugin folders that are links (never followed) */
+    public $linkedplugins = [];
 
     /**
      * Find the Moodle code folder from a given path or the current folder.
@@ -1265,20 +1329,26 @@ final class MS_Moodle {
         if (!is_file($cj)) {
             $cj = $this->webroot . '/lib/components.json';
         }
-        $comp = json_decode((string) @file_get_contents($cj), true) ?: [];
+        $comp = json_decode(ms_read($cj, 4194304), true) ?: [];
         foreach (($comp['plugintypes'] ?? []) as $type => $rel) {
-            $abs = $this->root . '/' . $rel;
-            if (!is_dir($abs)) {
-                $abs = $this->webroot . '/' . preg_replace('#^public/#', '', $rel);
+            $abs = $this->type_dir((string) $type, $rel, true);
+            if ($abs !== null) {
+                $this->plugintypes[$type] = $abs;
             }
-            $this->plugintypes[$type] = $abs;
         }
         // Subplugin types declared by plugins (paths are relative to the web root).
         foreach ($this->plugintypes as $type => $dir) {
             foreach (glob($dir . '/*/db/subplugins.json') ?: [] as $sj) {
-                $s = json_decode((string) @file_get_contents($sj), true) ?: [];
-                foreach (($s['plugintypes'] ?? []) as $st => $rel) {
-                    $this->plugintypes[$st] = $this->webroot . '/' . preg_replace('#^public/#', '', $rel);
+                $s = json_decode(ms_read($sj, 1048576), true) ?: [];
+                $types = array_merge($s['plugintypes'] ?? [], $s['subplugintypes'] ?? []);
+                foreach ($types as $st => $rel) {
+                    if (isset($this->plugintypes[$st])) {
+                        continue;
+                    }
+                    $abs = $this->type_dir((string) $st, $rel, false);
+                    if ($abs !== null) {
+                        $this->plugintypes[$st] = $abs;
+                    }
                 }
             }
         }
@@ -1286,8 +1356,45 @@ final class MS_Moodle {
         if (!is_file($pj)) {
             $pj = $this->webroot . '/lib/plugins.json';
         }
-        $p = json_decode((string) @file_get_contents($pj), true) ?: [];
+        $p = json_decode(ms_read($pj, 4194304), true) ?: [];
         $this->standard = $p['standard'] ?? [];
+    }
+
+    /**
+     * The folder of one plugin type, or null when the site's metadata names a path Site Shield will not use.
+     *
+     * The path comes from files the web server may be able to change, so it must be a plain relative path
+     * that stays inside this Moodle site, and must not be or pass through a link.
+     *
+     * @param string $type plugin type name
+     * @param mixed $rel path from components.json or subplugins.json
+     * @param bool $core whether it came from lib/components.json (relative to the code root)
+     * @return string|null
+     */
+    private function type_dir(string $type, $rel, bool $core): ?string {
+        $rel = is_string($rel) ? $rel : '';
+        if (
+            !preg_match('/^[a-z][a-z0-9_]*$/', $type)
+                || !preg_match('#^[a-z0-9_]+(?:/[a-z0-9_]+)*$#', $rel) || strlen($rel) > 200
+        ) {
+            $this->rejectedtypes[$type] = $rel;
+            return null;
+        }
+        $cands = $core ? [$this->root . '/' . $rel, $this->webroot . '/' . preg_replace('#^public/#', '', $rel)]
+            : [$this->webroot . '/' . preg_replace('#^public/#', '', $rel)];
+        foreach ($cands as $abs) {
+            if (!is_dir($abs)) {
+                continue;
+            }
+            $real = realpath($abs);
+            if ($real !== $abs || !ms_starts($real . '/', $this->root . '/')) {
+                // A link, or a path that resolves somewhere outside the site.
+                $this->rejectedtypes[$type] = $rel;
+                return null;
+            }
+            return $abs;
+        }
+        return $cands[count($cands) - 1];
     }
 
     /**
@@ -1312,6 +1419,11 @@ final class MS_Moodle {
                 }
                 // Skip directories that are themselves plugin type roots (e.g. mod/assign/submission).
                 if (in_array($pd, $this->plugintypes, true)) {
+                    continue;
+                }
+                if (is_link($pd)) {
+                    // A plugin folder that is a link could send root anywhere: report it, never follow it.
+                    $this->linkedplugins[$pd] = $pd;
                     continue;
                 }
                 $std = in_array($name, $this->standard[$type] ?? [], true);
@@ -1346,12 +1458,47 @@ final class MS_DB {
      */
     public static function connect(MS_Moodle $m, MS_Report $r): ?self {
         $c = $m->cfg;
-        $type = (string) ($c['dbtype'] ?? '');
-        $opts = is_array($c['dboptions'] ?? null) ? $c['dboptions'] : [];
-        $host = (string) ($c['dbhost'] ?? 'localhost');
-        $port = (string) ($opts['dbport'] ?? '');
-        $sock = (string) ($opts['dbsocket'] ?? '');
-        $name = (string) ($c['dbname'] ?? '');
+        [$now] = ms_db_endpoint($c, []);
+        $end = $now;
+        if (ms_is_root() && !defined('SITESHIELD_LIBRARY')) {
+            // Root connects only to the database recorded at enrolment, never to one config.php now names.
+            if (!is_array($m->enrolled['db'] ?? null)) {
+                $r->add(
+                    'high',
+                    'Site Shield',
+                    'Root has not recorded this site\'s database',
+                    'This site was enrolled before Site Shield 1.0.4, which also records the database root may read. Until then '
+                        . 'the database checks (new administrators, risky settings) are not run.',
+                    'Run enroll again: site-shield enroll --moodle=' . $m->root . ' --dataroot=' . $m->dataroot()
+                        . ' --webuser=' . (string) ($m->enrolled['webuser'] ?? 'www-data')
+                );
+                ms_gap('Database checks: the database endpoint is not enrolled');
+                return null;
+            }
+            $end = array_merge($now, array_intersect_key($m->enrolled['db'], $now));
+            $changed = [];
+            foreach (['type', 'host', 'port', 'socket', 'name', 'prefix'] as $k) {
+                if ((string) $end[$k] !== (string) $now[$k]) {
+                    $changed[] = $k;
+                }
+            }
+            if ($changed) {
+                $r->add(
+                    'high',
+                    'Moodle config',
+                    'config.php names a different database than root enrolled',
+                    'These database settings in config.php differ from the ones recorded at enrolment: ' . implode(', ', $changed)
+                        . '. Root kept to the enrolled database. Pointing a site at another database is a way to hide '
+                        . 'administrator accounts from scans.',
+                    'If you moved the database yourself, enroll again. Otherwise treat config.php as tampered with.'
+                );
+            }
+        }
+        $type = (string) $end['type'];
+        $host = (string) $end['host'];
+        $port = (string) $end['port'];
+        $sock = (string) $end['socket'];
+        $name = (string) $end['name'];
         if (in_array($type, ['mysqli', 'mariadb', 'auroramysql'], true)) {
             if (!extension_loaded('pdo_mysql')) {
                 $r->note('Database checks skipped: the pdo_mysql PHP extension is not installed for the CLI.');
@@ -1403,7 +1550,7 @@ final class MS_DB {
         }
         $db = new self();
         $db->pdo = $pdo;
-        $db->prefix = (string) ($c['prefix'] ?? 'mdl_');
+        $db->prefix = (string) $end['prefix'];
         if (!preg_match('/^[a-z0-9_]{0,40}$/i', $db->prefix)) {
             $r->note('Database checks skipped: the table prefix in config.php is not a plain name.');
             return null;
@@ -1426,6 +1573,8 @@ final class MS_DB {
             $st->execute($params);
             return $st->fetchAll();
         } catch (\Throwable $e) {
+            // A failed query is not the same as "nothing found": the check it served is incomplete.
+            ms_gap('Database query failed (' . substr(preg_replace('/\s+/', ' ', ms_redact($e->getMessage())), 0, 160) . ')');
             return [];
         }
     }
@@ -3021,10 +3170,26 @@ function ms_scan_file(string $f, array $levels, int $max = 8388608): array {
     if ($size > 100000 && $self !== '' && @sha1_file($f) === $self) {
         return [];
     }
-    if ($size === false || $size > $max) {
+    if ($size === false || !is_readable($f)) {
+        ms_gap('File could not be read: ' . $f);
         return [];
     }
-    return ms_scan_text(ms_read($f, $max), $levels);
+    if ($size > $max) {
+        // Too big to read whole: check the start and the end, where code usually sits, and say so.
+        ms_gap('File too large to scan completely (' . round($size / 1048576, 1) . ' MB): ' . $f);
+        $tail = '';
+        if (($h = @fopen($f, 'rb')) !== false) {
+            @fseek($h, -min(1048576, $size), SEEK_END);
+            $tail = (string) fread($h, 1048576);
+            fclose($h);
+        }
+        return array_merge(ms_scan_text(ms_read($f, $max), $levels), ms_scan_text($tail, $levels));
+    }
+    $txt = ms_read($f, $max);
+    if ($txt === '' && $size > 0) {
+        ms_gap('File could not be read: ' . $f);
+    }
+    return ms_scan_text($txt, $levels);
 }
 
 /**
@@ -4017,6 +4182,27 @@ function ms_check_integrity(MS_Report $r, MS_Moodle $m, array $opts): void {
         );
     }
     $plugins = $m->plugins();
+    foreach ($m->rejectedtypes as $type => $rel) {
+        $r->add(
+            'high',
+            'Plugins',
+            'Plugin type "' . $type . '" points outside the site or through a link',
+            'Moodle\'s plugin lists (lib/components.json or a plugin\'s db/subplugins.json) give "' . $rel . '" as its folder. '
+                . 'Real plugin types are plain folders inside Moodle. Site Shield did not follow it.',
+            'Compare those files with a clean copy of Moodle and the plugin. Changing them is a way to hide code from scans.'
+        );
+    }
+    foreach ($m->linkedplugins as $pd) {
+        $r->add(
+            'high',
+            'Plugins',
+            'Plugin folder is a link: ' . ms_rel($pd, $m->root),
+            'It points to ' . (string) @readlink($pd) . '. Moodle plugins are real folders; a link can hide code or send scans '
+                . 'elsewhere. Site Shield did not follow it.',
+            'Replace the link with the real plugin folder, or remove it if you do not know it.',
+            [$pd]
+        );
+    }
     $addon = [];
     foreach ($plugins as $comp => $p) {
         if (!$p['standard']) {
@@ -4631,16 +4817,28 @@ function ms_check_web(MS_Report $r, ?MS_Moodle $m, string $url): void {
  *
  * The kit contains scripts that admins run as root, so every path and name written into it is checked:
  * plain absolute paths outside system folders, and a plain user name. Values come from root's enrolled
- * site file when there is one. A kit built from config.php (for example by the dashboard's download
- * button, which runs as the web server) says so in every script, and the scripts check the values
+ * site file when there is one, and root only builds a kit for an enrolled site. Root writes the kit into a
+ * new folder that only root can open, so nobody can place links in it first. A kit built from config.php
+ * (only the dashboard's read-only snippets are) says so in every script, and the scripts check the values
  * again before they change anything.
  *
  * @param MS_Moodle $m
  * @param array $opts
- * @return string folder written
+ * @return string folder written, or '' when root refused to write it
  */
 function ms_harden(MS_Moodle $m, array $opts): string {
-    $out = rtrim($opts['out'] ?? (getcwd() . '/site-shield-hardening'), '/');
+    $out = rtrim($opts['out'] ?? (ms_is_root() ? '/root/site-shield-hardening' : getcwd() . '/site-shield-hardening'), '/');
+    if (ms_is_root() && !defined('SITESHIELD_LIBRARY')) {
+        if (file_exists($out) || is_link($out)) {
+            MS_CLI::say('Refusing: ' . $out . ' already exists. Give a new folder with --out=/root/new-folder.');
+            return '';
+        }
+        $plain = preg_match('#^/[A-Za-z0-9._/@+-]+$#', $out) && !preg_match('#(^|/)\.\.?(/|$)|//#', $out);
+        if (!$plain || !ms_secure_dir($out, 0700)) {
+            MS_CLI::say('Refusing: ' . $out . ' could not be created as a folder only root can use.');
+            return '';
+        }
+    }
     $enrolled = $m->enrolled !== null;
     $webuser = $enrolled ? (string) $m->enrolled['webuser'] : ms_web_user($m);
     $root = $m->root;
@@ -5035,9 +5233,10 @@ MD;
  * @param string $file
  * @param string $data
  * @param int $mode
+ * @param int|null $gid group to give the file before it appears
  * @return bool
  */
-function ms_atomic_write(string $file, string $data, int $mode = 0644): bool {
+function ms_atomic_write(string $file, string $data, int $mode = 0644, ?int $gid = null): bool {
     $dir = dirname($file);
     if (is_link($dir) || !is_dir($dir)) {
         return false;
@@ -5050,11 +5249,28 @@ function ms_atomic_write(string $file, string $data, int $mode = 0644): bool {
     $ok = fwrite($fh, $data) === strlen($data);
     fflush($fh);
     fclose($fh);
-    if (!$ok || !@chmod($tmp, $mode) || !@rename($tmp, $file)) {
+    if (!$ok || ($gid !== null && !@chgrp($tmp, $gid)) || !@chmod($tmp, $mode) || !@rename($tmp, $file)) {
         @unlink($tmp);
         return false;
     }
     return true;
+}
+
+/**
+ * The group id of the site's web server user, for the published reports.
+ *
+ * @param MS_Moodle $m
+ * @return int|null
+ */
+function ms_web_gid(MS_Moodle $m): ?int {
+    $user = (string) ($m->enrolled['webuser'] ?? '');
+    if (!ms_is_root()) {
+        return function_exists('posix_getegid') ? posix_getegid() : null;
+    }
+    if ($user === '' || !function_exists('posix_getpwnam') || !($pw = @posix_getpwnam($user)) || (int) $pw['gid'] === 0) {
+        return null;
+    }
+    return (int) $pw['gid'];
 }
 
 /**
@@ -5406,8 +5622,10 @@ function ms_load_site(MS_Moodle $m, array $opts): ?array {
 /**
  * Record a site's paths in a root-owned file. Run once, at install, by root.
  *
- * The moodledata path comes from --dataroot when given. Otherwise config.php is read, but only accepted
- * when it sets $CFG->dataroot once, plainly, and contains nothing that could make the real value differ.
+ * The moodledata path and the web server user must be given (--dataroot, --webuser): config.php may have
+ * been changed by the web server, so its values are only shown as a suggestion for the administrator to check.
+ * The database endpoint (type, host, port, socket, name, prefix) is recorded too, so root never connects
+ * to a different server just because config.php now says so. The password still comes from config.php.
  *
  * @param MS_Moodle $m
  * @param array $opts
@@ -5418,15 +5636,14 @@ function ms_enroll(MS_Moodle $m, array $opts): array {
         return [false, $p . '.'];
     }
     $given = is_string($opts['dataroot'] ?? null) ? (rtrim($opts['dataroot'], '/') ?: '/') : '';
-    if ($given === '') {
-        $uncertain = $m->uncertain_keys();
-        if (isset($uncertain['dataroot']) || $m->cfgdynamic) {
-            return [false, 'config.php does not set $CFG->dataroot in a way Site Shield can be sure of ('
-                . (
-                    $uncertain['dataroot'] ?? implode(', ', $m->cfgdynamic)
-                ) . '). Check it yourself and pass --dataroot=/path/to/moodledata.'];
-        }
-        $given = rtrim((string) ($m->cfg['dataroot'] ?? ''), '/');
+    if ($given === '' || !is_string($opts['webuser'] ?? null)) {
+        $suggest = rtrim((string) ($m->cfg['dataroot'] ?? ''), '/');
+        return [false, 'Give the moodledata folder and the web server user yourself, for example:' . "\n"
+            . '  site-shield enroll --moodle=' . $m->root . ' --dataroot=' . ($given ?: ($suggest ?: '/path/to/moodledata'))
+            . ' --webuser=' . (is_string($opts['webuser'] ?? null) ? $opts['webuser'] : ms_web_user($m))
+            . ' --email=you@example.com'
+            . "\n" . 'The values shown come from config.php and the running web server. Check them before you use them: '
+            . 'the web server may be able to change config.php.'];
     }
     $real = realpath($given);
     if ($real === false || !is_dir($real) || is_link($given)) {
@@ -5438,10 +5655,7 @@ function ms_enroll(MS_Moodle $m, array $opts): array {
     if (ms_starts($real . '/', $m->root . '/') || ms_starts($m->root . '/', $real . '/')) {
         return [false, 'moodledata and the Moodle code folder must not contain each other.'];
     }
-    if (!is_dir($real . '/filedir') && empty($opts['dataroot'])) {
-        return [false, $real . ' does not look like moodledata (it has no filedir folder). Pass --dataroot to confirm it.'];
-    }
-    $webuser = is_string($opts['webuser'] ?? null) ? $opts['webuser'] : ms_web_user($m);
+    $webuser = (string) $opts['webuser'];
     if (!ms_valid_user($webuser)) {
         return [false, 'The web server user "' . $webuser . '" is not a plain user name. Pass --webuser=NAME.'];
     }
@@ -5454,6 +5668,17 @@ function ms_enroll(MS_Moodle $m, array $opts): array {
         'wwwroot' => preg_match('#^https?://[A-Za-z0-9.:/_~%-]+$#', $www) ? $www : '',
         'enrolled' => time(),
     ];
+    [$db, $dberror] = ms_db_endpoint($m->cfg, $opts);
+    if ($dberror !== null) {
+        return [false, $dberror];
+    }
+    $site['db'] = $db;
+    if (!empty($opts['ping'])) {
+        if (!preg_match('#^https://[^\s\'"]+$#', (string) $opts['ping'])) {
+            return [false, 'The monitor ping address must be an https:// address.'];
+        }
+        $site['ping'] = (string) $opts['ping'];
+    }
     if (!empty($opts['email'])) {
         if (!filter_var($opts['email'], FILTER_VALIDATE_EMAIL) || preg_match('/[\r\n]/', (string) $opts['email'])) {
             return [false, 'The alert e-mail address is not valid.'];
@@ -5475,7 +5700,50 @@ function ms_enroll(MS_Moodle $m, array $opts): array {
         return [false, 'Could not write ' . $file . '.'];
     }
     $m->enrolled = $site;
-    return [true, 'Enrolled ' . $m->root . ' (moodledata ' . $real . ', web user ' . $webuser . ') in ' . $file . '.'];
+    $dbtext = $db['type'] === '' ? 'no database' : 'database ' . $db['type'] . ' ' . $db['name'] . ' on '
+        . ($db['socket'] !== '' ? $db['socket'] : $db['host'] . ($db['port'] !== '' ? ':' . $db['port'] : ''));
+    return [true, 'Enrolled ' . $m->root . ' (moodledata ' . $real . ', web user ' . $webuser . ', ' . $dbtext . ') in ' . $file
+        . '. Check the database: if it is not the one this site uses, enroll again with --dbhost, --dbport, --dbsocket '
+        . 'or --dbname.'];
+}
+
+/**
+ * The database endpoint to record at enrolment: config.php's values unless overridden, each checked to be plain.
+ *
+ * @param array $cfg literal $CFG values
+ * @param array $opts --dbhost, --dbport, --dbsocket, --dbname overrides
+ * @return array [endpoint, error or null]
+ */
+function ms_db_endpoint(array $cfg, array $opts): array {
+    $dbopts = is_array($cfg['dboptions'] ?? null) ? $cfg['dboptions'] : [];
+    $sock = (string) ($opts['dbsocket'] ?? ($dbopts['dbsocket'] ?? ''));
+    $db = [
+        'type' => (string) ($cfg['dbtype'] ?? ''),
+        'host' => (string) ($opts['dbhost'] ?? ($cfg['dbhost'] ?? 'localhost')),
+        'port' => (string) ($opts['dbport'] ?? ($dbopts['dbport'] ?? '')),
+        'socket' => ($sock === '1' || $sock === '0') ? '' : $sock,
+        'name' => (string) ($opts['dbname'] ?? ($cfg['dbname'] ?? '')),
+        'prefix' => (string) ($cfg['prefix'] ?? 'mdl_'),
+    ];
+    if ($db['type'] !== '' && !preg_match('/^[a-z]{2,20}$/', $db['type'])) {
+        return [$db, 'The database type in config.php is not a plain name.'];
+    }
+    if (!preg_match('/^[A-Za-z0-9.:_-]{1,253}$/', $db['host']) && !preg_match('/^\[[0-9a-f:]+\]$/i', $db['host'])) {
+        return [$db, 'The database host is not a plain host name or address. Pass --dbhost=NAME.'];
+    }
+    if ($db['port'] !== '' && !preg_match('/^\d{1,5}$/', $db['port'])) {
+        return [$db, 'The database port is not a number. Pass --dbport=NUMBER.'];
+    }
+    if (
+        $db['socket'] !== '' && ms_path_problem($db['socket'], 'The database socket') !== null
+            && !preg_match('#^/(var/)?run/(mysqld|postgresql|mysql)(/[A-Za-z0-9._-]+)?$#', $db['socket'])
+    ) {
+        return [$db, 'The database socket is not a plain path. Pass --dbsocket=/path/to/socket.'];
+    }
+    if (!preg_match('/^[A-Za-z0-9_$-]{0,64}$/', $db['name']) || !preg_match('/^[a-z0-9_]{0,40}$/i', $db['prefix'])) {
+        return [$db, 'The database name or table prefix in config.php is not a plain name. Pass --dbname=NAME.'];
+    }
+    return [$db, null];
 }
 
 /**
@@ -5844,10 +6112,11 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
 }
 
 /**
- * Alert root's own channels (e-mail, webhook) about critical and high findings.
+ * Send root's own alert for new critical or high findings, by e-mail and/or webhook.
  *
- * This is the channel an attacker on the web server cannot silence: the Moodle dashboard is a convenience,
- * this is the alarm. A problem is sent when it first appears, and again once a day while it stays open.
+ * Each destination keeps its own record of what it was told. A finding only counts as sent once that
+ * destination accepted it (mail() returned true, or the webhook answered 2xx), so a failed send is tried
+ * again on the next run, and the failure itself is added to the report.
  *
  * @param MS_Report $r
  * @param array $opts
@@ -5857,44 +6126,172 @@ function ms_watch(MS_Moodle $m, array $opts, MS_Report $r): void {
 function ms_alert(MS_Report $r, array $opts, MS_Moodle $m): void {
     $email = (string) ($opts['email'] ?? ($m->enrolled['email'] ?? ''));
     $hook = (string) ($opts['webhook'] ?? ($m->enrolled['webhook'] ?? ''));
-    if ($email === '' && $hook === '') {
+    $dests = [];
+    if ($email !== '') {
+        $dests['email'] = $email;
+    }
+    if ($hook !== '') {
+        $dests['webhook'] = $hook;
+    }
+    if (!$dests) {
         return;
     }
     $serious = array_values(array_filter($r->sorted(), function ($f) {
         return in_array($f['severity'], ['critical', 'high'], true);
     }));
     $statefile = dirname(ms_state_file($opts, $m)) . '/alerts-' . substr(sha1($m->root), 0, 10) . '.json';
-    $state = is_file($statefile) && !is_link($statefile) ? (json_decode((string) file_get_contents($statefile), true) ?: []) : [];
+    $state = is_file($statefile) && !is_link($statefile) ? (json_decode(ms_read($statefile, 1048576), true) ?: []) : [];
+    if (isset($state['ids'])) {
+        // Format before 1.0.4: one record for every destination.
+        $state = ['email' => $state, 'webhook' => $state];
+    }
     $ids = array_column($serious, 'id');
     sort($ids);
-    $known = $state['ids'] ?? [];
-    $new = array_diff($ids, $known);
-    if (!$serious || (!$new && time() - (int) ($state['time'] ?? 0) < 86400)) {
-        if (!$serious && $known) {
-            ms_atomic_write($statefile, (string) json_encode(['ids' => [], 'time' => 0]), 0600);
-        }
-        return;
-    }
     $c = $r->counts();
     $host = (string) gethostname();
     $subject = '[Site Shield] ' . $r->verdict() . ' on ' . $host . ' (' . $c['critical'] . ' critical, ' . $c['high'] . ' high)';
     $subject = preg_replace('/[\r\n]+/', ' ', $subject);
-    if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL)) {
-        @mail($email, $subject, ms_render_text($r, false));
+    $failed = [];
+    $changed = false;
+    foreach ($dests as $kind => $to) {
+        $known = $state[$kind]['ids'] ?? [];
+        $new = array_diff($ids, $known);
+        $due = $serious && ($new || time() - (int) ($state[$kind]['time'] ?? 0) >= 86400);
+        if (!$due) {
+            if (!$serious && ($known || !empty($state[$kind]['failed']))) {
+                $state[$kind] = ['ids' => [], 'time' => 0];
+                $changed = true;
+            }
+            continue;
+        }
+        $error = $kind === 'email' ? ms_send_mail($to, $subject, ms_render_text($r, false))
+            : ms_send_webhook($to, $subject, $host, $m, $serious, $r);
+        if ($error === null) {
+            $state[$kind] = ['ids' => $ids, 'time' => time()];
+        } else {
+            $failed[] = $kind . ': ' . $error;
+            $state[$kind] = ['ids' => $known, 'time' => (int) ($state[$kind]['time'] ?? 0), 'failed' => time(),
+                'error' => $error];
+        }
+        $changed = true;
     }
-    if ($hook !== '' && function_exists('curl_init') && ms_starts($hook, 'https://')) {
-        $items = array_map(function ($f) {
-            return ['severity' => $f['severity'], 'area' => $f['area'], 'title' => $f['title'], 'fix' => $f['fix']];
-        }, $serious);
-        $ch = curl_init($hook);
-        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15,
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS => json_encode(['text' => $subject, 'host' => $host, 'site' => $m->root, 'findings' => $items])]);
-        curl_exec($ch);
-        curl_close($ch);
+    if ($changed && !ms_atomic_write($statefile, (string) json_encode($state), 0600)) {
+        $failed[] = 'could not save the alert record ' . $statefile;
     }
-    ms_atomic_write($statefile, (string) json_encode(['ids' => $ids, 'time' => time()]), 0600);
+    if ($failed) {
+        $r->add(
+            'high',
+            'Site Shield',
+            'Root could not send its alert',
+            'Serious findings were not delivered (' . implode('; ', $failed) . '). They will be sent again on the next run.',
+            'Check the mail system on this server (sendmail or postfix) and the webhook address given to "site-shield enroll".'
+        );
+    }
+}
+
+/**
+ * Hand an alert to the local mail system.
+ *
+ * @param string $to
+ * @param string $subject
+ * @param string $body
+ * @return string|null error, or null when the mail system accepted it
+ */
+function ms_send_mail(string $to, string $subject, string $body): ?string {
+    if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+        return 'the address is not valid';
+    }
+    if (!function_exists('mail')) {
+        return 'PHP mail() is not available';
+    }
+    return @mail($to, $subject, $body) ? null : 'the mail system refused the message';
+}
+
+/**
+ * Post an alert to a webhook. Account names are taken out of the titles, as the Moodle plugin does.
+ *
+ * @param string $hook
+ * @param string $subject
+ * @param string $host
+ * @param MS_Moodle $m
+ * @param array $serious findings
+ * @param MS_Report $r
+ * @return string|null error, or null when the webhook answered 2xx
+ */
+function ms_send_webhook(string $hook, string $subject, string $host, MS_Moodle $m, array $serious, MS_Report $r): ?string {
+    if (!ms_starts($hook, 'https://')) {
+        return 'the webhook is not an https address';
+    }
+    if (!function_exists('curl_init')) {
+        return 'the PHP curl extension is not installed for the command line';
+    }
+    $names = array_filter(array_column($r->meta['userrefs'] ?? [], 'username'), 'strlen');
+    $items = array_map(function ($f) use ($names) {
+        $title = $f['title'];
+        foreach ($names as $name) {
+            $pattern = '/(?<![A-Za-z0-9_.@-])' . preg_quote((string) $name, '/') . '(?![A-Za-z0-9_@-])/u';
+            $title = preg_replace($pattern, '[account]', $title) ?? $title;
+        }
+        return ['severity' => $f['severity'], 'area' => $f['area'], 'title' => $title];
+    }, $serious);
+    $ch = curl_init($hook);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15,
+        CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS => json_encode(['text' => $subject, 'host' => $host, 'site' => $m->root, 'findings' => $items])]);
+    $res = curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
+    curl_close($ch);
+    if ($res === false) {
+        return 'the webhook could not be reached (' . ($err ?: 'no answer') . ')';
+    }
+    return ($code >= 200 && $code < 300) ? null : 'the webhook answered HTTP ' . $code;
+}
+
+/**
+ * Tell an outside monitor (a "dead man's switch" such as Healthchecks or Uptime Kuma) that this run finished.
+ *
+ * The monitor alerts when the pings stop, which catches what root's own alerts cannot: a scan that no
+ * longer runs, crashes or is killed. The URL is given with --ping or saved by "enroll".
+ *
+ * @param MS_Report $r
+ * @param array $opts
+ * @param MS_Moodle $m
+ * @param string $cmd check or watch
+ * @return void
+ */
+function ms_ping(MS_Report $r, array $opts, MS_Moodle $m, string $cmd): void {
+    $url = (string) ($opts['ping'] ?? ($m->enrolled['ping'] ?? ''));
+    if ($url === '') {
+        return;
+    }
+    if (!ms_starts($url, 'https://') || !function_exists('curl_init')) {
+        $r->add(
+            'medium',
+            'Site Shield',
+            'Root could not ping the outside monitor',
+            'The ping address must be https and the PHP curl extension must be installed for the command line.',
+            'Give an https address with --ping when you enroll.'
+        );
+        return;
+    }
+    $ch = curl_init($url . (ms_contains($url, '?') ? '&' : '?') . 'kind=' . $cmd);
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 10, CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+        CURLOPT_FOLLOWLOCATION => false]);
+    $res = curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($res === false || $code < 200 || $code >= 300) {
+        $r->add(
+            'medium',
+            'Site Shield',
+            'Root could not ping the outside monitor',
+            'The ping to the monitor failed' . ($res === false ? '' : ' (HTTP ' . $code . ')') . '. If it keeps failing, the '
+                . 'monitor will report this server as down.',
+            'Check the ping address saved by "site-shield enroll" and this server\'s outgoing https.'
+        );
+    }
 }
 
 // Rendering.
@@ -6113,9 +6510,15 @@ Options
   --html=FILE          Also write a shareable HTML report.
   --publish            Save the signed result in /var/lib/site-shield/reports/<site>/
                        so the Site Shield dashboard in Moodle shows this server scan.
-  --dataroot=PATH      enroll: moodledata, if config.php cannot be read with certainty.
-  --webuser=NAME       enroll: the user the web server runs as, if not detected.
-  --out=DIR            Where "harden" writes the kit (default ./site-shield-hardening).
+  --dataroot=PATH      enroll (required): the moodledata folder. Check it yourself.
+  --webuser=NAME       enroll (required): the user the web server runs as.
+  --dbhost=, --dbport=, --dbsocket=, --dbname=
+                       enroll: the database root may read, if not the one in config.php.
+  --ping=URL           enroll, check, watch: https address of an outside monitor (a "dead
+                       man's switch") that alerts when the pings stop. Saved by enroll.
+  --server-only        check: only check the server, without a Moodle site.
+  --out=DIR            Where "harden" writes the kit (root: a new folder, default
+                       /root/site-shield-hardening).
   --email=ADDR         check, watch: e-mail alerts (uses the server's mail()). Saved by
                        enroll, so cron lines do not need it.
   --webhook=URL        check, watch: POST JSON alerts (Slack/Teams/Discord "text").
@@ -6138,6 +6541,7 @@ TXT;
  */
 function ms_run_check(?MS_Moodle $m, array $opts): MS_Report {
     ms_offline(!empty($opts['offline']));
+    ms_gap(null, true);
     $r = new MS_Report();
     $r->meta['host'] = gethostname();
     $r->meta['php'] = PHP_VERSION;
@@ -6285,7 +6689,10 @@ function ms_publish(MS_Report $r, MS_Moodle $m, array $opts, string $name = 'ser
             return false;
         }
         $base = dirname($dir);
-        $ok = ms_secure_dir(dirname($base), 0711) && ms_secure_dir($base, 0711) && ms_secure_dir($dir, 0755);
+        // Only root and this site's web server group may read the reports: other accounts on a shared server may not.
+        $gid = ms_web_gid($m);
+        $ok = $gid !== null && ms_secure_dir(dirname($base), 0711) && ms_secure_dir($base, 0711) && ms_secure_dir($dir, 0750)
+            && @chgrp($dir, $gid) && @chmod($dir, 0750);
     } else {
         $ok = $m->dataroot() !== '' && is_dir($m->dataroot()) && ms_safe_mkdir($dir, 0755);
     }
@@ -6303,7 +6710,15 @@ function ms_publish(MS_Report $r, MS_Moodle $m, array $opts, string $name = 'ser
     if ($env['alg'] !== 'ed25519') {
         MS_CLI::say('Warning: the report is not signed (PHP sodium is missing or the key folder is not usable).');
     }
-    if (!ms_atomic_write($dir . '/' . $name, (string) json_encode($env, JSON_UNESCAPED_SLASHES), 0644)) {
+    $root = ms_is_root() || !empty($opts['publish-root']);
+    if (
+        !ms_atomic_write(
+            $dir . '/' . $name,
+            (string) json_encode($env, JSON_UNESCAPED_SLASHES),
+            $root ? 0640 : 0644,
+            $root ? $gid : null
+        )
+    ) {
         MS_CLI::say('Could not write ' . $dir . '/' . $name);
         return false;
     }
@@ -6318,9 +6733,11 @@ function ms_publish(MS_Report $r, MS_Moodle $m, array $opts, string $name = 'ser
  * @return array
  */
 function ms_report_array(MS_Report $r): array {
+    $r->finish();
     return [
         'scanner' => 'site-shield',
         'version' => MS_VERSION,
+        'incomplete' => count($r->gaps),
         'verdict' => $r->verdict(),
         'score' => $r->score(),
         'counts' => $r->counts(),
@@ -6357,9 +6774,17 @@ function ms_main(array $argv): int {
         return 3;
     }
     $root = MS_Moodle::locate(is_string($opts['moodle'] ?? null) ? $opts['moodle'] : null);
-    $m = $root ? new MS_Moodle($root) : null;
+    $m = ($root && empty($opts['server-only'])) ? new MS_Moodle($root) : null;
     if ($m) {
         ms_load_site($m, $opts);
+    }
+    // Root only works on a site whose paths root itself recorded: config.php may have been changed by the web server.
+    if ($m && $m->enrolled === null && ms_is_root() && in_array($cmd, ['check', 'scan', 'watch', 'baseline', 'harden'], true)) {
+        fwrite(STDERR, "Refusing: root has not enrolled " . $m->root . ", so it does not know which paths it can trust.\n"
+            . "Run once: site-shield enroll --moodle=" . $m->root . " --dataroot=/path/to/moodledata --webuser=www-data"
+            . " --email=you@example.com\n"
+            . "To check only the server, without a Moodle site, add --server-only.\n");
+        return 3;
     }
     $r = new MS_Report();
     $r->meta['host'] = gethostname();
@@ -6391,6 +6816,9 @@ function ms_main(array $argv): int {
                 return 3;
             }
             $dir = ms_harden($m, $opts);
+            if ($dir === '') {
+                return 3;
+            }
             echo "Hardening kit written to $dir\nStart with $dir/README.md\n";
             return 0;
 
@@ -6429,8 +6857,11 @@ function ms_main(array $argv): int {
             $r->meta['site'] = $m->root;
             $r->meta['time'] = time();
             ms_check_enrolment($r, $m);
+            ms_gap(null, true);
             ms_watch($m, $opts, $r);
+            $r->finish();
             ms_alert($r, $opts, $m);
+            ms_ping($r, $opts, $m, 'watch');
             if (!empty($opts['publish'])) {
                 ms_publish($r, $m, $opts, 'heartbeat.json');
             }
@@ -6449,8 +6880,10 @@ function ms_main(array $argv): int {
         case 'check':
         case 'scan':
             $r = ms_run_check($m, $opts);
+            $r->finish();
             if ($m) {
                 ms_alert($r, $opts, $m);
+                ms_ping($r, $opts, $m, 'check');
             }
             if (!empty($opts['publish']) && $m && $m->dataroot()) {
                 ms_publish($r, $m, $opts);

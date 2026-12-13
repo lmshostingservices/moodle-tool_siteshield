@@ -28,10 +28,10 @@ namespace tool_siteshield\local;
  */
 class release {
     /** @var string git tag of this release */
-    const TAG = 'v1.0.3';
+    const TAG = 'v1.0.4';
 
     /** @var string SHA-256 of lib/engine/site-shield.php in this release */
-    const ENGINE_SHA256 = '63ef10f6fcff53b8121d8d88384814ab434fe27801e8fab03bcbad66a0220f97';
+    const ENGINE_SHA256 = '0b696ad4eaa536acd3c389864309d52ba307cfdc0e547741eee864f97a0c2b57';
 
     /** @var string the public repository */
     const REPO = 'https://github.com/lmshostingservices/moodle-tool_siteshield';

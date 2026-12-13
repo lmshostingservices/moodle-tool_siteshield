@@ -209,28 +209,6 @@ class engine {
     }
 
     /**
-     * Build the hardening kit for this site and return it as a ZIP file path.
-     *
-     * @return string
-     */
-    public static function hardening_zip(): string {
-        self::load();
-        $dir = make_request_directory();
-        $kit = \tool_siteshield\engine\ms_harden(self::moodle(), ['out' => $dir . '/site-shield-hardening']);
-        $files = [];
-        $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($kit, \FilesystemIterator::SKIP_DOTS));
-        foreach ($it as $f) {
-            $files['site-shield-hardening/' . substr($f->getPathname(), strlen($kit) + 1)] = $f->getPathname();
-        }
-        // The engine itself, so the root scan can be run straight from the kit.
-        $files['site-shield-hardening/site-shield.php'] = self::path();
-        $zip = $dir . '/site-shield-hardening.zip';
-        $packer = get_file_packer('application/zip');
-        $packer->archive_to_pathname($files, $zip);
-        return $zip;
-    }
-
-    /**
      * Read one generated hardening file (for showing snippets on the page).
      *
      * @return array name => content
@@ -242,7 +220,7 @@ class engine {
         $out = [];
         $files = [
             'php/99-site-shield.ini', 'moodle/config-additions.php', 'nginx/site-shield.conf', 'nginx/site-shield-http.conf',
-            'apache/site-shield.conf', 'modsecurity/site-shield.conf', 'scripts/lock-permissions.sh', 'firewall/web-egress.nft',
+            'apache/site-shield.conf', 'modsecurity/site-shield.conf', 'firewall/web-egress.nft',
         ];
         foreach ($files as $rel) {
             if (is_file($kit . '/' . $rel)) {

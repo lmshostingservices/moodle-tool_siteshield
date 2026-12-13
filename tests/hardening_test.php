@@ -165,8 +165,16 @@ final class hardening_test extends \advanced_testcase {
             [$ok] = \tool_siteshield\engine\ms_enroll($m, ['keys' => $keys, 'dataroot' => $bad, 'webuser' => 'www-data']);
             $this->assertFalse($ok, $bad);
         }
+        // The moodledata folder must be given: config.php's value is only offered as a suggestion.
         [$ok, $msg] = \tool_siteshield\engine\ms_enroll($m, ['keys' => $keys, 'webuser' => 'www-data']);
+        $this->assertFalse($ok);
+        $this->assertStringContainsString('--dataroot=' . $data, $msg);
+        [$ok, $msg] = \tool_siteshield\engine\ms_enroll($m, ['keys' => $keys, 'webuser' => 'www-data', 'dataroot' => $data]);
         $this->assertTrue($ok, $msg);
+        $this->assertSame('', $m->enrolled['db']['type']);
+        [$ok] = \tool_siteshield\engine\ms_enroll($m, ['keys' => $keys, 'webuser' => 'www-data', 'dataroot' => $data,
+            'dbhost' => 'evil;host=x']);
+        $this->assertFalse($ok);
         $file = \tool_siteshield\engine\ms_site_file(['keys' => $keys], $m->root);
         $this->assertSame(0600, fileperms($file) & 0777);
 
@@ -200,7 +208,9 @@ final class hardening_test extends \advanced_testcase {
         $this->assertSame('heartbeat', $payload['kind']);
         $this->assertSame(\tool_siteshield\engine\ms_site_id($m->root, realpath($data)), $payload['site']);
         $this->assertStringNotContainsString('198.51.100.7', json_encode($payload));
-        $this->assertSame(0755, fileperms($dir) & 0777);
+        // Readable by this site's web server group only, not by every account on the server.
+        $this->assertSame(0750, fileperms($dir) & 0777);
+        $this->assertSame(0640, fileperms($dir . '/heartbeat.json') & 0777);
     }
 
     /**
@@ -263,5 +273,49 @@ final class hardening_test extends \advanced_testcase {
         $a->add('high', 'Watch', '4 new files in moodledata', '', '', ['y.php']);
         $this->assertSame($a->findings[0]['id'], $a->findings[1]['id']);
         $this->assertNotSame($a->findings[1]['id'], $a->findings[2]['id']);
+    }
+
+    /**
+     * Plugin types that point outside the site or through a link are refused and reported, never followed.
+     */
+    public function test_plugin_types_contained(): void {
+        [$root] = $this->fake_site("<?php\n\$CFG = new stdClass();\n\$CFG->dataroot = 'DATA';\n");
+        mkdir($root . '/lib');
+        mkdir($root . '/local/good', 0777, true);
+        mkdir($root . '/mod');
+        symlink(sys_get_temp_dir(), $root . '/mod/linked');
+        symlink(sys_get_temp_dir(), $root . '/linkedtype');
+        file_put_contents($root . '/lib/components.json', json_encode(['plugintypes' => [
+            'local' => 'local', 'mod' => 'mod', 'up' => '../..', 'sneak' => 'local/../../..', 'abs' => '/etc', 'ln' => 'linkedtype',
+        ]]));
+        $m = new \tool_siteshield\engine\MS_Moodle($root);
+        $this->assertSame(['local', 'mod'], array_keys($m->plugintypes));
+        $this->assertSame(['up', 'sneak', 'abs', 'ln'], array_keys($m->rejectedtypes));
+        $plugins = $m->plugins();
+        $this->assertArrayHasKey('local_good', $plugins);
+        $this->assertArrayNotHasKey('mod_linked', $plugins);
+        $this->assertContains($root . '/mod/linked', $m->linkedplugins);
+    }
+
+    /**
+     * Files that cannot be scanned whole make the scan incomplete, and the verdict says so.
+     */
+    public function test_incomplete_scan(): void {
+        \tool_siteshield\engine\ms_gap(null, true);
+        $dir = make_request_directory();
+        // The sample is put together at run time so this file is never mistaken for a backdoor.
+        $sample = '<' . '?php ' . 'ev' . 'al(' . '$_PO' . 'ST["x"]);';
+        file_put_contents($dir . '/big.php', str_repeat(' ', 5000) . $sample);
+        $hits = \tool_siteshield\engine\ms_scan_file($dir . '/big.php', ['critical', 'high'], 1000);
+        $this->assertNotEmpty($hits, 'the end of a file too large to read whole is still checked');
+        $r = new \tool_siteshield\engine\MS_Report();
+        $r->add('low', 'Test', 'Something minor');
+        $this->assertSame('Scan incomplete', $r->verdict());
+        $out = \tool_siteshield\engine\ms_report_array($r);
+        $this->assertSame(1, $out['incomplete']);
+        $this->assertContains('Parts of the scan could not be completed', array_column($out['findings'], 'title'));
+
+        $clean = new \tool_siteshield\engine\MS_Report();
+        $this->assertSame('Well protected', $clean->verdict());
     }
 }

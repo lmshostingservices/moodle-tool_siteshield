@@ -210,12 +210,17 @@ class dashboard {
     protected static function hero(array $report): array {
         $c = $report['counts'];
         $tone = $c['critical'] ? 'danger' : ($c['high'] ? 'warning' : ($c['medium'] ? 'caution' : 'success'));
+        // A scan that could not check everything never reads as "well protected".
+        $key = (!$c['critical'] && !$c['high'] && !empty($report['incomplete'])) ? 'incomplete' : $tone;
+        if ($key === 'incomplete') {
+            $tone = 'caution';
+        }
         $r = 52;
         $circ = round(2 * M_PI * $r, 1);
         return [
             'score' => (int) $report['score'],
-            'verdict' => self::str('verdict_' . $tone),
-            'verdictdesc' => self::str('verdict_' . $tone . '_desc'),
+            'verdict' => self::str('verdict_' . $key),
+            'verdictdesc' => self::str('verdict_' . $key . '_desc'),
             'tone' => $tone,
             'circ' => $circ,
             'dash' => round($circ * $report['score'] / 100, 1),
@@ -333,7 +338,9 @@ class dashboard {
         return 'curl -fsSLo ' . $tmp . ' ' . \tool_siteshield\local\release::engine_url() . "\n" .
             'sha256sum ' . $tmp . '   # must match the SHA-256 on ' . \tool_siteshield\local\release::release_url() . "\n" .
             'sudo install -o root -g root -m 0700 ' . $tmp . ' ' . self::ROOT_ENGINE . "\n" .
-            'sudo php ' . self::ROOT_ENGINE . ' enroll --moodle=' . self::moodle_root() . ' --email=you@example.com' . "\n" .
+            '# Check the moodledata folder and web server user below yourself before you run this.' . "\n" .
+            'sudo php ' . self::ROOT_ENGINE . ' enroll --moodle=' . self::moodle_root() . ' --dataroot=' . self::dataroot()
+                . ' --webuser=' . self::web_user() . ' --email=you@example.com' . "\n" .
             self::root_command() . "\n" .
             'sudo php ' . self::ROOT_ENGINE . ' key';
     }
@@ -361,6 +368,16 @@ class dashboard {
     protected static function moodle_root(): string {
         global $CFG;
         return isset($CFG->root) ? $CFG->root : $CFG->dirroot;
+    }
+
+    /**
+     * The moodledata folder, for the command line examples (the administrator checks it before use).
+     *
+     * @return string
+     */
+    protected static function dataroot(): string {
+        global $CFG;
+        return $CFG->dataroot;
     }
 
     /**
@@ -488,7 +505,9 @@ class dashboard {
             'total' => $n,
             'percent' => (int) round($done * 100 / $n),
             'canmanage' => $this->canmanage,
-            'kiturl' => self::url('harden', ['action' => 'kit', 'sesskey' => sesskey()])->out(false),
+            // Root builds the kit itself: a kit served by the web server could have been changed by whoever controls it.
+            'kitcommand' => 'sudo php ' . self::ROOT_ENGINE . ' harden --moodle=' . self::moodle_root()
+                . ' --out=/root/site-shield-hardening',
             'hasreport' => (bool) $report,
         ];
     }

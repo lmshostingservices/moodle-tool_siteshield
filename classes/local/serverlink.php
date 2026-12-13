@@ -100,7 +100,14 @@ class serverlink {
             } else if ($now - $out['report']['meta']['time'] > self::REPORT_MAX_AGE) {
                 $out['issues'][] = self::issue('high', 'serverlink_stale', userdate($out['report']['meta']['time']));
             }
-            if (get_config('tool_siteshield', 'heartbeatlast')) {
+            $pinnedat = (int) get_config('tool_siteshield', 'serverkeypinned');
+            if (
+                !get_config('tool_siteshield', 'heartbeatlast') && !$out['heartbeat'] && $pinnedat
+                    && $now - $pinnedat > self::HEARTBEAT_MAX_AGE
+            ) {
+                // The 15-minute watch was never set up, or has never once reached this site.
+                $out['issues'][] = self::issue('high', 'serverlink_nowatch');
+            } else if (get_config('tool_siteshield', 'heartbeatlast')) {
                 $beat = $out['heartbeat']['meta']['time'] ?? 0;
                 if ($now - $beat > self::HEARTBEAT_MAX_AGE) {
                     $out['issues'][] = self::issue(

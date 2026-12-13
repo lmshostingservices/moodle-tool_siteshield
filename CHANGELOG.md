@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.4] - 2026-12-13
+
+Security release: fixes from an independent review of 1.0.3. After upgrading, install the root engine from this release and run `enroll` again (it now needs `--dataroot` and `--webuser`, and records the database), then trust the key again only if its fingerprint changed (it should not).
+
+- Root no longer follows plugin folders from Moodle's own lists (`lib/components.json`, `db/subplugins.json`) that are links or lead outside the site. They, and plugin folders that are links, are reported as high findings.
+- The hardening kit is no longer offered as a download from Moodle. Root builds it on the server with `site-shield harden`, in a new folder only root can open. The Hardening page still shows the snippets to read.
+- Root's own alerts only count as sent when the mail system or webhook (HTTP 2xx) accepts them. Failed alerts are tried again on the next run and shown as a finding. Account names are removed from root's webhook, as they already were from Moodle's.
+- New `--ping=https://...` (saved by `enroll`): root pings an outside monitor after every check and watch, so you find out if the root engine stops running. Moodle also reports a watch that has never checked in.
+- Files too large or unreadable to scan, folders that cannot be opened and failed database queries are listed in a "Parts of the scan could not be completed" finding. The verdict then says "Scan incomplete", never "Well protected". The end of a very large file is still scanned.
+- Root refuses to check, watch, baseline or harden a Moodle site it has not enrolled (use `--server-only` for a server check without Moodle). `enroll` needs `--dataroot` and `--webuser`, and shows `config.php`'s values only as a suggestion.
+- `enroll` records the database endpoint, and root connects only to it. If `config.php` later names a different database, that is a high finding.
+- Published reports can be read only by root and the web server's group (folder 0750, files 0640), not by every account on a shared server.
+
 ## [1.0.3] - 2026-12-12
 
 Security release: fixes every issue from an independent review of 1.0.2 (1 critical, 7 high, 8 medium, 9 low). 1.0.2 was never served to clients. Upgrade, then reinstall the root engine from the GitHub release and run `enroll` once (the Monitoring page shows the commands), and confirm the server key on the Monitoring page.

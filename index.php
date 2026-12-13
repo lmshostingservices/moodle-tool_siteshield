@@ -84,11 +84,6 @@ if ($needfresh && ($view !== 'overview' || $action !== '')) {
 if ($action !== '') {
     require_sesskey();
     require_capability('tool/siteshield:manage', $context);
-    if ($action === 'kit') {
-        $zip = \tool_siteshield\local\engine::hardening_zip();
-        send_file($zip, 'site-shield-hardening.zip', 0, 0, false, true, 'application/zip');
-        die();
-    }
     if (!data_submitted()) {
         throw new moodle_exception('invalidrequest');
     }

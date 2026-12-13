@@ -35,8 +35,9 @@
     </div>
     {{#canmanage}}
     <div class="tss-plan-kit">
-        <a class="btn mds-btn tss-btn tss-btn-primary btn-primary mds-btn--size-md" href="{{kiturl}}"><i class="fa-solid fa-download" aria-hidden="true"></i>{{#str}} download_kit, tool_siteshield {{/str}}</a>
-        <span class="tss-muted">{{#str}} download_kit_desc, tool_siteshield {{/str}}</span>
+        <strong>{{#str}} kit_root, tool_siteshield {{/str}}</strong>
+        <div class="tss-file"><pre tabindex="0">{{kitcommand}}</pre></div>
+        <span class="tss-muted">{{#str}} kit_root_desc, tool_siteshield {{/str}}</span>
     </div>
     {{/canmanage}}
 </section>
