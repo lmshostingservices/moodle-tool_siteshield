@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.2] - 2026-12-16
+
+Moodle Marketplace terms for free plugins. Nothing to do after upgrading, and the root engine is unchanged (no need to reinstall or enroll again).
+
+- The "More from LMS Labs" panel is now off by default. Sites that already show it keep their choice; turn it on or off under Site Shield settings (Show "More from LMS Labs").
+- The panel no longer links to LMS Labs sales pages: "See all" and the Essay Guard tile now open the Moodle Marketplace.
+
 ## [1.1.1] - 2026-12-13
 
 Bug fix release. If you run the root engine, install it from this release (its SHA-256 has changed). There is no need to enroll again.

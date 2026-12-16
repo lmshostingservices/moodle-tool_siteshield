@@ -30,11 +30,11 @@ class promo {
     /** @var string LMS Labs website. */
     public const WEBSITE = 'https://lms-labs.com/';
 
-    /** @var string All LMS Labs plugins. */
-    public const PLUGINS = 'https://lms-labs.com/plugins';
-
     /** @var string LMS Labs on the Moodle Marketplace. */
     public const MARKETPLACE = 'https://marketplace.moodle.com/user/31';
+
+    /** @var string All LMS Labs plugins: the Moodle Marketplace listing, never a vendor sales page. */
+    public const PLUGINS = self::MARKETPLACE;
 
     /** @var string LMS Hosting Services on YouTube. */
     public const YOUTUBE = 'https://www.youtube.com/@LMSHostingServices';
@@ -46,19 +46,18 @@ class promo {
         'fastgrade' => ['fa-bolt', 'c3', 'https://lms-labs.com/docs/fast-grade'],
         'interactivevideo' => ['fa-circle-play', 'c4', 'https://lms-labs.com/docs/ai-interactive-video'],
         'contentcreator' => ['fa-wand-magic-sparkles', 'c5', 'https://lms-labs.com/docs/ai-content-creator'],
-        'essayguard' => ['fa-user-shield', 'c6', 'https://lms-labs.com/plugins'],
+        'essayguard' => ['fa-user-shield', 'c6', 'https://marketplace.moodle.com/plugins/plagiarism_essayguard'],
         'learningactivities' => ['fa-puzzle-piece', 'c7', 'https://lms-labs.com/docs/ai-learning-activities'],
         'knowledgecheck' => ['fa-circle-question', 'c8', 'https://lms-labs.com/docs/ai-knowledge-check'],
     ];
 
     /**
-     * Whether the panel is switched on.
+     * Whether the panel is switched on. It is off unless an administrator turns it on.
      *
      * @return bool
      */
     public static function enabled(): bool {
-        $v = get_config('tool_siteshield', 'showpromo');
-        return $v === false || (bool) $v;
+        return !empty(get_config('tool_siteshield', 'showpromo'));
     }
 
     /**

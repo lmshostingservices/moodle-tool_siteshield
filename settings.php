@@ -77,7 +77,7 @@ if ($hassiteconfig) {
             'tool_siteshield/showpromo',
             get_string('settings_showpromo', 'tool_siteshield'),
             get_string('settings_showpromo_desc', 'tool_siteshield'),
-            1
+            0
         ));
     }
 }

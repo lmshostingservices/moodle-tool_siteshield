@@ -28,7 +28,7 @@ namespace tool_siteshield\local;
  */
 class release {
     /** @var string git tag of this release */
-    const TAG = 'v1.1.1';
+    const TAG = 'v1.1.2';
 
     /** @var string SHA-256 of lib/engine/site-shield.php in this release */
     const ENGINE_SHA256 = '2766f6eff3f61aeabddcd8894bbea19d14a24a205f3706d4ca5df9d85aa11334';
