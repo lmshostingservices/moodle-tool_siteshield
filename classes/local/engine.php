@@ -43,6 +43,46 @@ class engine {
         require_once(self::path());
         \tool_siteshield\engine\MS_CLI::$quiet = true;
         \tool_siteshield\engine\MS_CLI::$color = false;
+        \tool_siteshield\engine\ms_transport([self::class, 'download']);
+    }
+
+    /**
+     * Download for the engine's online checks, with Moodle's curl class, so the site's proxy settings and
+     * blocked hosts and ports apply.
+     *
+     * @param string $url
+     * @param int $timeout seconds
+     * @param string|null $saveto file to save to, or null to return the content
+     * @return string|null the content, or $saveto; null when the download failed
+     */
+    public static function download(string $url, int $timeout = 30, ?string $saveto = null): ?string {
+        global $CFG;
+        require_once($CFG->libdir . '/filelib.php');
+        if (strpos($url, 'https://') !== 0) {
+            return null;
+        }
+        $curl = new \curl();
+        $options = [
+            'CURLOPT_FOLLOWLOCATION' => true,
+            'CURLOPT_MAXREDIRS' => 5,
+            'CURLOPT_CONNECTTIMEOUT' => 15,
+            'CURLOPT_TIMEOUT' => $saveto === null ? $timeout : 900,
+            'CURLOPT_PROTOCOLS' => CURLPROTO_HTTPS,
+            'CURLOPT_REDIR_PROTOCOLS' => CURLPROTO_HTTPS,
+        ];
+        if ($saveto !== null) {
+            $result = $curl->download_one($url, null, $options + ['filepath' => $saveto]);
+        } else {
+            $result = $curl->get($url, [], $options);
+        }
+        $code = (int) ($curl->get_info()['http_code'] ?? 0);
+        if ($curl->get_errno() || $result === false || $code < 200 || $code >= 400) {
+            if ($saveto !== null && is_file($saveto)) {
+                unlink($saveto);
+            }
+            return null;
+        }
+        return $saveto ?? (string) $result;
     }
 
     /**
@@ -100,9 +140,11 @@ class engine {
             'state' => self::datadir() . '/state',
             'skip' => 'logs',
             'days' => 30,
-            // Clean copies of Moodle and plugins decide what counts as official: keep them in Moodle's own
-            // cache, never in a shared temp folder another account on the server could fill first.
+            // Clean copies of Moodle and plugins decide what counts as official: keep them in Site Shield's own
+            // folder in moodledata, never in a shared temp folder another account on the server could fill first.
             'cache' => self::datadir() . '/cache',
+            // When that folder is not safe to use, the engine downloads to a Moodle temporary folder instead.
+            'tempdir' => 'make_request_directory',
         ];
         if (!get_config('tool_siteshield', 'online')) {
             $opts['offline'] = true;

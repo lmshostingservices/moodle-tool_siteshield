@@ -198,7 +198,10 @@ final class hardening_test extends \advanced_testcase {
         $m = new \tool_siteshield\engine\MS_Moodle($root);
         $r = new \tool_siteshield\engine\MS_Report();
         $r->meta['time'] = time();
-        $r->add('high', 'Logs', 'PHP2Shell-style request bursts seen', '', '', ['198.51.100.7 POST / other-site.example']);
+        $r->add('high', 'logs_bursts', [], [
+            '198.51.100.7 POST / other-site.example',
+            \tool_siteshield\engine\ms_t('log_iptime', ['ip' => '198.51.100.7', 'time' => 'now']),
+        ]);
         $pub = $this->private_dir() . '/reports';
         $opts = ['keys' => make_request_directory() . '/keys', 'publish-root' => $pub];
         $this->assertTrue(\tool_siteshield\engine\ms_publish($r, $m, $opts, 'heartbeat.json'));
@@ -268,9 +271,10 @@ final class hardening_test extends \advanced_testcase {
      */
     public function test_finding_ids(): void {
         $a = new \tool_siteshield\engine\MS_Report();
-        $a->add('high', 'Watch', '3 new files in moodledata', '', '', ['x.php']);
-        $a->add('high', 'Watch', '4 new files in moodledata', '', '', ['x.php']);
-        $a->add('high', 'Watch', '4 new files in moodledata', '', '', ['y.php']);
+        $place = \tool_siteshield\engine\ms_t('place_data');
+        $a->add('high', 'watch_newfiles', ['count' => 3, 'place' => $place], ['x.php']);
+        $a->add('high', 'watch_newfiles', ['count' => 4, 'place' => $place], ['x.php']);
+        $a->add('high', 'watch_newfiles', ['count' => 4, 'place' => $place], ['y.php']);
         $this->assertSame($a->findings[0]['id'], $a->findings[1]['id']);
         $this->assertNotSame($a->findings[1]['id'], $a->findings[2]['id']);
     }
@@ -283,8 +287,10 @@ final class hardening_test extends \advanced_testcase {
         mkdir($root . '/lib');
         mkdir($root . '/local/good', 0777, true);
         mkdir($root . '/mod');
-        symlink(sys_get_temp_dir(), $root . '/mod/linked');
-        symlink(sys_get_temp_dir(), $root . '/linkedtype');
+        // Moodle's remove_dir() follows links when it clears test folders, so these must only lead to an empty folder.
+        $outside = make_request_directory();
+        symlink($outside, $root . '/mod/linked');
+        symlink($outside, $root . '/linkedtype');
         file_put_contents($root . '/lib/components.json', json_encode(['plugintypes' => [
             'local' => 'local', 'mod' => 'mod', 'up' => '../..', 'sneak' => 'local/../../..', 'abs' => '/etc', 'ln' => 'linkedtype',
         ]]));
@@ -295,6 +301,8 @@ final class hardening_test extends \advanced_testcase {
         $this->assertArrayHasKey('local_good', $plugins);
         $this->assertArrayNotHasKey('mod_linked', $plugins);
         $this->assertContains($root . '/mod/linked', $m->linkedplugins);
+        unlink($root . '/mod/linked');
+        unlink($root . '/linkedtype');
     }
 
     /**
@@ -309,7 +317,7 @@ final class hardening_test extends \advanced_testcase {
         $hits = \tool_siteshield\engine\ms_scan_file($dir . '/big.php', ['critical', 'high'], 1000);
         $this->assertNotEmpty($hits, 'the end of a file too large to read whole is still checked');
         $r = new \tool_siteshield\engine\MS_Report();
-        $r->add('low', 'Test', 'Something minor');
+        $r->add('low', 'watch_config');
         $this->assertSame('Scan incomplete', $r->verdict());
         $out = \tool_siteshield\engine\ms_report_array($r);
         $this->assertSame(1, $out['incomplete']);
@@ -327,23 +335,27 @@ final class hardening_test extends \advanced_testcase {
         $r = new \tool_siteshield\engine\MS_Report();
         \tool_siteshield\engine\ms_import_reader($r, [
             'findings' => [
-                ['severity' => 'high', 'area' => 'Code', 'title' => 'Real finding', 'detail' => str_repeat('x', 20000), 'fix' => '',
-                    'evidence' => ['a.php', ['nested' => 'b.php']]],
-                ['severity' => 'urgent', 'area' => 'Code', 'title' => 'Made-up severity'],
+                ['severity' => 'high', 'code' => 'code_suspicious', 'params' => ['file' => str_repeat('x', 20000)],
+                    'title' => 'A title the reader made up', 'evidence' => ['a.php', 'b.php', ['nested' => 'c.php']],
+                    'evidencetexts' => [1 => ['t' => 'gap_file', 'a' => ['path' => 'b.php']]]],
+                ['severity' => 'urgent', 'code' => 'code_suspicious'],
+                ['severity' => 'high', 'code' => 'made_up'],
                 'not a finding',
             ],
-            'notes' => ['A note'],
-            'gaps' => ['File could not be read: x.php'],
+            'notes' => [['t' => 'note_php_noini', 'a' => []], ['t' => 'made_up', 'a' => []], 'A note'],
+            'gaps' => [['t' => 'gap_file', 'a' => ['path' => 'x.php']]],
             'meta' => ['site' => 'https://example.test', 'root' => false, 'userrefs' => [['id' => '7', 'username' => 'admin']]],
         ]);
         $this->assertCount(1, $r->findings);
-        $this->assertSame('Real finding', $r->findings[0]['title']);
-        $this->assertSame(8000, strlen($r->findings[0]['detail']));
+        $this->assertSame('Suspicious code in ' . str_repeat('x', 8000), $r->findings[0]['title']);
+        $this->assertSame(['a.php', 'File could not be read: b.php', ''], $r->findings[0]['evidence']);
         $this->assertArrayNotHasKey('root', $r->meta);
         $this->assertSame('https://example.test', $r->meta['site']);
         $this->assertSame('admin', $r->meta['userrefs'][7]['username']);
-        $this->assertSame(['A note'], $r->notes);
-        $this->assertSame(['File could not be read: x.php'], \tool_siteshield\engine\ms_gap(null, true));
+        $this->assertCount(1, $r->notes);
+        $this->assertStringStartsWith('No system php.ini', $r->notes[0]);
+        $gaps = array_map('tool_siteshield\engine\ms_render', \tool_siteshield\engine\ms_gap(null, true));
+        $this->assertSame(['File could not be read: x.php'], $gaps);
     }
 
     /**

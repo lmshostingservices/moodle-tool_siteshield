@@ -20,6 +20,7 @@ use moodle_url;
 use tool_siteshield\local\engine;
 use tool_siteshield\local\serverlink;
 use tool_siteshield\local\store;
+use tool_siteshield\local\texts;
 
 /**
  * Builds template data for Site Shield's pages.
@@ -169,7 +170,7 @@ class dashboard {
     }
 
     /**
-     * Turn engine findings into template rows.
+     * Turn engine findings into template rows, in the reader's language.
      *
      * @param array $findings
      * @param string|null $only severity filter
@@ -181,6 +182,7 @@ class dashboard {
             if ($only && $f['severity'] !== $only) {
                 continue;
             }
+            $f = texts::finding($f);
             $evidence = array_map(function ($e) {
                 return ['text' => (string) $e];
             }, array_slice($f['evidence'] ?? [], 0, 40));
@@ -404,7 +406,7 @@ class dashboard {
         $rows = self::rows($report['findings'], $sev);
         $notes = array_map(function ($n) {
             return ['text' => $n];
-        }, $report['notes'] ?? []);
+        }, texts::notes($report));
         return [
             'hasreport' => true,
             'sources' => $sources,
@@ -429,6 +431,7 @@ class dashboard {
      */
     public function harden(): array {
         [, $report] = self::pick(self::reports());
+        // The engine's own English titles, which every engine version publishes: compared, never shown.
         $titles = [];
         foreach ($report['findings'] ?? [] as $f) {
             $titles[] = [$f['severity'], $f['title']];

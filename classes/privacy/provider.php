@@ -115,6 +115,7 @@ class provider implements
             $data = json_decode($scan->data, true) ?: [];
             $lines = [];
             foreach ($data['findings'] ?? [] as $f) {
+                $f = \tool_siteshield\local\texts::finding($f);
                 $text = json_encode([$f['title'] ?? '', $f['evidence'] ?? []]);
                 if ($ref->username !== '' && strpos((string) $text, $ref->username) !== false) {
                     $lines[] = (object) ['title' => $f['title'] ?? '', 'evidence' => array_values(array_filter(

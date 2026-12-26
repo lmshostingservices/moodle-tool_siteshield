@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.0] - 2026-12-26
+
+Translations and online checks, from the Moodle Marketplace review. Nothing to do after upgrading: the next nightly scan (or "Scan now") uses the new texts.
+
+- Every scan finding on the dashboard, with its explanation, fix, evidence and notes, now comes from Moodle's language strings, so it can be translated and changed like any other text in Moodle. Alerts to administrators use the same strings. The command line output of the root engine stays English.
+- Online checks inside Moodle (the latest Moodle release, clean copies of Moodle and plugins) now use Moodle's own connection settings, so the site's proxy and its blocked hosts and ports apply.
+- Inside Moodle, downloads for those checks are only ever kept in moodledata or a Moodle temporary folder, never in the server's shared temporary folder.
+- If you run the root engine, installing the copy from this release lets its findings be shown in your language too (its SHA-256 has changed). The 1.1.x engine keeps working, in English. There is no need to enroll again.
+- Unit tests: the plugin's own tests no longer link to the system temporary folder. Moodle's test clean-up follows links, so running the tests could empty that folder. Live sites were never affected.
+
 ## [1.1.2] - 2026-12-16
 
 Moodle Marketplace terms for free plugins. Nothing to do after upgrading, and the root engine is unchanged (no need to reinstall or enroll again).

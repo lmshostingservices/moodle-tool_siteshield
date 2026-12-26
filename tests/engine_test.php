@@ -119,6 +119,43 @@ final class engine_test extends \advanced_testcase {
     }
 
     /**
+     * Downloads inside Moodle go through Moodle's curl class, so blocked hosts are not contacted.
+     */
+    public function test_downloads_respect_blocked_hosts(): void {
+        global $CFG;
+        require_once($CFG->libdir . '/filelib.php');
+        $this->resetAfterTest();
+        \curl::mock_response('answer');
+        $this->assertSame('answer', \tool_siteshield\engine\ms_http_get('https://download.moodle.org/x'));
+        $this->assertNull(\tool_siteshield\engine\ms_http_get('http://download.moodle.org/x'), 'https only');
+
+        set_config('curlsecurityblockedhosts', 'localhost');
+        $file = make_request_directory() . '/x.zip';
+        $this->assertNull(\tool_siteshield\engine\ms_http_get('https://localhost/x'));
+        $this->assertNull(\tool_siteshield\engine\ms_http_get('https://localhost/x', 30, $file));
+        $this->assertFileDoesNotExist($file);
+        // Moodle itself reports each blocked address as a debugging message.
+        $this->assertDebuggingCalledCount(2);
+    }
+
+    /**
+     * Inside Moodle, downloads are kept in the given folder or a Moodle temporary folder, never the system's.
+     */
+    public function test_cache_stays_in_moodle_folders(): void {
+        global $CFG;
+        $good = make_request_directory() . '/cache';
+        $this->assertSame($good, \tool_siteshield\engine\ms_cache_dir(['cache' => $good]));
+
+        // A folder every account can write to is refused.
+        chmod($good, 0777);
+        $this->assertNull(\tool_siteshield\engine\ms_cache_dir(['cache' => $good]));
+        $this->assertNull(\tool_siteshield\engine\ms_cache_dir([]));
+        $dir = \tool_siteshield\engine\ms_cache_dir(['cache' => $good, 'tempdir' => 'make_request_directory']);
+        $this->assertDirectoryExists($dir);
+        $this->assertStringStartsWith($CFG->localrequestdir ?? $CFG->tempdir, $dir);
+    }
+
+    /**
      * Every plugin, subplugins included, is found in the folder Moodle itself uses for it.
      */
     public function test_plugin_folders_match_moodle(): void {
@@ -150,7 +187,7 @@ final class engine_test extends \advanced_testcase {
         chmod($dir . '/locked', 0);
         \tool_siteshield\engine\ms_gap(null, true);
         iterator_to_array(\tool_siteshield\engine\ms_walk($dir, [], false, true));
-        $gaps = \tool_siteshield\engine\ms_gap(null, true);
+        $gaps = array_map('tool_siteshield\engine\ms_render', \tool_siteshield\engine\ms_gap(null, true));
         chmod($dir . '/locked', 0700);
         $this->assertSame(['Folder could not be opened: ' . $dir . '/locked'], $gaps);
     }
