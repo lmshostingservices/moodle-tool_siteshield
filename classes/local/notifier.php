@@ -57,6 +57,7 @@ class notifier {
         if (!$new) {
             return 0;
         }
+        $new = array_map([texts::class, 'finding'], $new);
         if (get_config('tool_siteshield', 'notifyadmins')) {
             self::message($new, $source);
         }
